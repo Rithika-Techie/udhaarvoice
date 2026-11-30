@@ -47,6 +47,12 @@ describe("parseVoiceTranscript", () => {
     expect(res3.type).toBe("credit");
     expect(res3.amount).toBe(100);
     expect(res3.matchedCustomer?.id).toBe("c1");
+
+    const res4 = parseVoiceTranscript("At 300 to Lakshmi.", "en-IN", customers);
+    expect(res4.status).toBe("clear");
+    expect(res4.type).toBe("credit");
+    expect(res4.amount).toBe(300);
+    expect(res4.matchedCustomer?.id).toBe("c2");
   });
 
   it("parses English payment phrases", () => {

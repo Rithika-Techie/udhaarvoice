@@ -80,6 +80,8 @@ const FILLER_WORDS = new Set([
   "an",
   "in",
   "on",
+  "at",
+  "please",
   "account",
   "khata",
   "rupee",

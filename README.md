@@ -8,13 +8,13 @@ Speak once to record a customer's credit or payment and immediately move on to t
 
 ## Key Features
 
-- **Tap-to-Record Voice Entry**: Tap the microphone, speak one short phrase (e.g. *"Ramesh 500 rupees"* or *"Ramesh paid 200"*), and the transaction is parsed and saved automatically when clear.
-- **5 Indian Languages**:
-  - English (`en-IN`)
-  - Hindi (`hi-IN`)
-  - Kannada (`kn-IN`)
-  - Tamil (`ta-IN`)
-  - Telugu (`te-IN`)
+- **Offline On-Device Speech Recognition (`Xenova/whisper-base`)**:
+  - Uses `@huggingface/transformers` running quantized Whisper ONNX (`q8`) locally in the browser via WebAssembly (`public/ort/`).
+  - One-time setup downloads `Xenova/whisper-base` (`77.5 MB`, 12 files) into the browser Cache API with persistent storage requested (`navigator.storage.persist()`).
+  - Once installed and verified locally, `allowRemoteModels` is disabled and inference runs 100% offline with zero cloud STT calls and zero API keys.
+- **5 Indian Languages (Parser + Whisper Multilingual)**:
+  - English (`en-IN`), Hindi (`hi-IN`), Kannada (`kn-IN`), Tamil (`ta-IN`), Telugu (`te-IN`)
+  - *Honest accuracy note*: `Xenova/whisper-base` (`q8`) has been verified with real spoken English audio (`"Ramesh 500 rupees"`, `"Ramesh paid 200"`, `"Add 300 to Lakshmi"`). Regional Indian language accuracy (Hindi, Kannada, Tamil, Telugu) depends on speaker pronunciation and `whisper-base` capacity; Manual Entry is always available as an instant fallback.
 - **Manual Entry Fallback**: Fast 2-field manual entry modal for browsers without Web Speech API support, noisy environments, or offline speech fallback.
 - **Accurate Ledger Calculations**:
   - `Outstanding Balance = Total Credit - Total Payments`
@@ -36,7 +36,7 @@ Speak once to record a customer's credit or payment and immediately move on to t
 
 - **Framework**: Next.js (App Router), React, TypeScript
 - **Styling**: Tailwind CSS
-- **Speech Recognition**: Browser Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`)
+- **Speech Recognition**: `@huggingface/transformers` (`Xenova/whisper-base`, quantized ONNX `q8` in WebAssembly via `onnxruntime-web`)
 - **Audio Feedback**: Web Audio API (`AudioContext`)
 - **Persistence**: IndexedDB (local-first) with `localStorage` fallback
 - **Testing**: Vitest
@@ -85,7 +85,7 @@ npm run build
 | **Tamil (`ta-IN`)** | `"ரமேஷ் 500 ரூபாய்"` | `"ரமேஷ் 200 கொடுத்தார்"` |
 | **Telugu (`te-IN`)** | `"రమేష్ 500 రూపాయలు"` | `"రమేష్ 200 ఇచ్చారు"` |
 
-> **Browser Note**: Web Speech API works best in Chrome and Edge over `localhost` or `https`. In unsupported browsers (such as Firefox) or when microphone access is denied, UdhaarVoice displays a clear message and provides one-tap **Manual Entry**.
+> **Offline Voice Note**: Connect to the internet once to download the `Xenova/whisper-base` (`77.5 MB`) model in the First-Time Offline Voice Setup card. After the model is verified and cached, you can disconnect the internet and record transactions offline. Manual Entry works offline at all times.
 
 ---
 
