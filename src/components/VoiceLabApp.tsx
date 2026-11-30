@@ -21,8 +21,14 @@ import { SUPPORTED_LANGUAGES } from "@/lib/languages";
 import {
   checkOfflineModelStatus,
   startOfflineAudioCapture,
+  type AudioCaptureMeta,
   type OfflineModelStatus,
 } from "@/lib/speech";
+import {
+  transcribeHybrid,
+  type ProviderPreference,
+  type SarvamMode,
+} from "@/lib/sttProvider";
 import {
   buildDefaultExpectedPhrase,
   buildIndianTestCustomers,
@@ -65,6 +71,11 @@ export function VoiceLabApp() {
   const [customPhrase, setCustomPhrase] = useState("Ramesh 500 rupees credit");
   const [noiseCondition, setNoiseCondition] = useState<NoiseCondition>("quiet");
   const [micDistance, setMicDistance] = useState<MicDistance>("15cm");
+  const [providerOption, setProviderOption] = useState<
+    "hybrid:codemix" | "hybrid:transcribe" | "hybrid:translit" | "offline-only"
+  >("hybrid:codemix");
+  const [lastProviderMeta, setLastProviderMeta] =
+    useState<AudioCaptureMeta | null>(null);
 
   const activeExpectedPhrase = useCustomPhrase
     ? customPhrase
@@ -132,16 +143,34 @@ export function VoiceLabApp() {
     }
 
     setErrorMsg(null);
+    const isOfflineOnly = providerOption === "offline-only";
+    const preference: ProviderPreference = isOfflineOnly
+      ? "offline-only"
+      : "hybrid";
+    const sarvamMode: SarvamMode = isOfflineOnly
+      ? "codemix"
+      : (providerOption.split(":")[1] as SarvamMode);
+
     const session = startOfflineAudioCapture({
       language,
+      allowWithoutLocalModel: !isOfflineOnly,
+      transcribeOverride: (samples) =>
+        transcribeHybrid({
+          samples,
+          language,
+          customers: testCustomers,
+          mode: sarvamMode,
+          preference,
+        }),
       onStart: () => setIsListening(true),
       onAudioLevel: setAudioLevel,
       onProcessing: () => {
         setIsListening(false);
         setIsProcessing(true);
       },
-      onFinalTranscript: (transcript, diagnostics) => {
+      onFinalTranscript: (transcript, diagnostics, meta) => {
         setIsProcessing(false);
+        setLastProviderMeta(meta ?? null);
         const run = evaluateRealRecording({
           language,
           noiseCondition,
@@ -389,6 +418,40 @@ export function VoiceLabApp() {
             ))}
           </div>
 
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex-1 min-w-[220px]">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Speech Provider &amp; Sarvam Mode
+              </label>
+              <select
+                value={providerOption}
+                onChange={(e) =>
+                  setProviderOption(
+                    e.target.value as
+                      | "hybrid:codemix"
+                      | "hybrid:transcribe"
+                      | "hybrid:translit"
+                      | "offline-only"
+                  )
+                }
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold"
+              >
+                <option value="hybrid:codemix">
+                  Hybrid: Sarvam Saaras v4 (codemix) → Whisper fallback
+                </option>
+                <option value="hybrid:transcribe">
+                  Hybrid: Sarvam Saaras v4 (transcribe) → Whisper fallback
+                </option>
+                <option value="hybrid:translit">
+                  Hybrid: Sarvam Saaras v4 (translit) → Whisper fallback
+                </option>
+                <option value="offline-only">
+                  Offline Only: Whisper Base (q8 WASM)
+                </option>
+              </select>
+            </div>
+          </div>
+
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <label className="block text-xs font-bold text-slate-700">
@@ -474,10 +537,23 @@ export function VoiceLabApp() {
             <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
               Latest Recording Comparison
             </h2>
-            <p className="text-sm bg-slate-100 rounded-xl p-3">
-              <strong>Whisper Output:</strong> &ldquo;
-              {latestRun.actualTranscript}&rdquo;
-            </p>
+            <div className="text-sm bg-slate-100 rounded-xl p-3 space-y-1">
+              <p>
+                <strong>Transcript:</strong> &ldquo;
+                {latestRun.actualTranscript}&rdquo;
+              </p>
+              {lastProviderMeta?.provider && (
+                <p className="text-xs text-slate-600">
+                  <strong>Provider:</strong>{" "}
+                  {lastProviderMeta.provider === "sarvam"
+                    ? `Sarvam Saaras v4 (${lastProviderMeta.metadata?.mode ?? "codemix"})`
+                    : `Whisper Offline (${lastProviderMeta.metadata?.fallbackReason ?? "local"})`}
+                  {latestRun.diagnostics?.inferenceMs
+                    ? ` • ${latestRun.diagnostics.inferenceMs} ms`
+                    : ""}
+                </p>
+              )}
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
               <div className="p-2.5 rounded-xl border border-slate-200">
                 <span className="text-slate-500 block">Customer</span>

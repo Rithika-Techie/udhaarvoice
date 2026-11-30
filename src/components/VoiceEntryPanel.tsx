@@ -21,9 +21,11 @@ import {
   checkOfflineModelStatus,
   isAudioCaptureSupported,
   startOfflineAudioCapture,
+  type AudioCaptureMeta,
   type OfflineModelStatus,
   type SpeechErrorCode,
 } from "@/lib/speech";
+import { transcribeHybrid } from "@/lib/sttProvider";
 import type {
   AudioDiagnostics,
   Customer,
@@ -114,6 +116,9 @@ export function VoiceEntryPanel({
   const [isProcessing, setIsProcessing] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [recognizedText, setRecognizedText] = useState("");
+  const [providerMeta, setProviderMeta] = useState<AudioCaptureMeta | null>(
+    null
+  );
   const [lastSaved, setLastSaved] = useState<LastSavedFeedback | null>(null);
   const [previewDraft, setPreviewDraft] = useState<VoicePreviewDraft | null>(
     null
@@ -173,7 +178,10 @@ export function VoiceEntryPanel({
       return;
     }
 
-    if (!modelStatus.installed) {
+    const isOnline =
+      typeof navigator !== "undefined" ? navigator.onLine : false;
+
+    if (!modelStatus.installed && !isOnline) {
       setErrorBanner({
         code: "model-not-installed",
         message:
@@ -184,9 +192,18 @@ export function VoiceEntryPanel({
 
     clearTransientPrompts();
     setRecognizedText("");
+    setProviderMeta(null);
 
     const session = startOfflineAudioCapture({
       language,
+      allowWithoutLocalModel: isOnline,
+      transcribeOverride: (samples) =>
+        transcribeHybrid({
+          samples,
+          language,
+          customers,
+          mode: "codemix",
+        }),
       onStart: () => {
         setIsListening(true);
       },
@@ -197,8 +214,9 @@ export function VoiceEntryPanel({
         setIsListening(false);
         setIsProcessing(true);
       },
-      onFinalTranscript: (finalText, diagnostics) => {
+      onFinalTranscript: (finalText, diagnostics, meta) => {
         setRecognizedText(finalText);
+        setProviderMeta(meta ?? null);
         if (diagnostics) setLastDiagnostics(diagnostics);
         setIsProcessing(false);
 
@@ -419,9 +437,22 @@ export function VoiceEntryPanel({
         </p>
 
         {recognizedText && (
-          <div className="mt-3 w-full rounded-xl bg-slate-100 px-3 py-2 text-sm text-slate-800 flex items-center justify-center gap-2">
-            <Volume2 className="w-4 h-4 text-teal-700 shrink-0" />
-            <span className="italic">&ldquo;{recognizedText}&rdquo;</span>
+          <div className="mt-3 w-full rounded-xl bg-slate-100 px-3 py-2 text-sm text-slate-800 space-y-1">
+            <div className="flex items-center justify-center gap-2">
+              <Volume2 className="w-4 h-4 text-teal-700 shrink-0" />
+              <span className="italic">&ldquo;{recognizedText}&rdquo;</span>
+            </div>
+            {providerMeta?.provider && (
+              <p className="text-[11px] font-semibold text-slate-600">
+                {providerMeta.provider === "sarvam"
+                  ? `Provider: Sarvam Saaras v4 (${providerMeta.metadata?.mode ?? "codemix"})`
+                  : `Provider: Whisper Local (Offline${
+                      providerMeta.metadata?.fallbackReason
+                        ? ` • ${providerMeta.metadata.fallbackReason}`
+                        : ""
+                    })`}
+              </p>
+            )}
           </div>
         )}
       </div>

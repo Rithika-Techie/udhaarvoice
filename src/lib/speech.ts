@@ -513,12 +513,32 @@ async function decodeBlobTo16kMono(blob: Blob): Promise<Float32Array> {
   }
 }
 
+export interface AudioCaptureMeta {
+  provider?: string;
+  metadata?: {
+    mode?: string;
+    fallbackReason?: string;
+    requestId?: string;
+  };
+}
+
 export interface AudioCaptureCallbacks {
   language: LanguageCode;
+  allowWithoutLocalModel?: boolean;
+  transcribeOverride?: (samples: Float32Array) => Promise<{
+    transcript: string;
+    diagnostics?: AudioDiagnostics;
+    provider?: string;
+    metadata?: AudioCaptureMeta["metadata"];
+  }>;
   onStart?: () => void;
   onAudioLevel?: (level: number) => void;
   onProcessing?: () => void;
-  onFinalTranscript: (text: string, diagnostics?: AudioDiagnostics) => void;
+  onFinalTranscript: (
+    text: string,
+    diagnostics?: AudioDiagnostics,
+    meta?: AudioCaptureMeta
+  ) => void;
   onError: (code: SpeechErrorCode, message: string) => void;
   onEnd?: () => void;
 }
@@ -564,12 +584,14 @@ export function startOfflineAudioCapture(
 
   (async () => {
     try {
-      const status = await checkOfflineModelStatus();
-      if (!status.installed) {
-        const mapped = mapSpeechError("MODEL_NOT_INSTALLED");
-        callbacks.onError(mapped.code, mapped.message);
-        callbacks.onEnd?.();
-        return;
+      if (!callbacks.allowWithoutLocalModel) {
+        const status = await checkOfflineModelStatus();
+        if (!status.installed) {
+          const mapped = mapSpeechError("MODEL_NOT_INSTALLED");
+          callbacks.onError(mapped.code, mapped.message);
+          callbacks.onEnd?.();
+          return;
+        }
       }
 
       stream = await navigator.mediaDevices.getUserMedia({
@@ -630,16 +652,28 @@ export function startOfflineAudioCapture(
             type: mediaRecorder?.mimeType || "audio/webm",
           });
           const samples = await decodeBlobTo16kMono(blob);
-          stage = "transcribe_offline";
-          const result = await transcribeAudioSamples(
-            samples,
-            callbacks.language
-          );
+          stage = callbacks.transcribeOverride
+            ? "transcribe_hybrid"
+            : "transcribe_offline";
+          const result = callbacks.transcribeOverride
+            ? await callbacks.transcribeOverride(samples)
+            : await transcribeAudioSamples(samples, callbacks.language);
           if (!result.transcript) {
             const mapped = mapSpeechError("NO_SPEECH_DETECTED");
             callbacks.onError(mapped.code, mapped.message);
           } else {
-            callbacks.onFinalTranscript(result.transcript, result.diagnostics);
+            const meta: AudioCaptureMeta | undefined =
+              "provider" in result
+                ? {
+                    provider: result.provider,
+                    metadata: result.metadata,
+                  }
+                : undefined;
+            callbacks.onFinalTranscript(
+              result.transcript,
+              result.diagnostics,
+              meta
+            );
           }
         } catch (err) {
           const key =
