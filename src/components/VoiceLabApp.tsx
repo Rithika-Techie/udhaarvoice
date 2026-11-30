@@ -1,0 +1,585 @@
+// ABOUTME: Development-only Real Audio Testing Lab for validating offline Whisper accuracy.
+// ABOUTME: Records live microphone audio across 5 languages and shop noise conditions locally.
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Download,
+  FlaskConical,
+  Loader2,
+  Mic,
+  Square,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import { OfflineModelSetup } from "@/components/OfflineModelSetup";
+import { formatINR } from "@/lib/calculations";
+import { SUPPORTED_LANGUAGES } from "@/lib/languages";
+import {
+  checkOfflineModelStatus,
+  startOfflineAudioCapture,
+  type OfflineModelStatus,
+} from "@/lib/speech";
+import {
+  buildIndianTestCustomers,
+  computeVoiceEvalReport,
+  evaluateRealRecording,
+  INDIAN_TEST_CUSTOMER_NAMES,
+  TEST_AMOUNTS,
+  type MicDistance,
+  type NoiseCondition,
+  type VoiceEvalRun,
+} from "@/lib/voiceEval";
+import type { LanguageCode, TransactionType } from "@/types/ledger";
+
+const NOISE_LABELS: Record<NoiseCondition, string> = {
+  quiet: "Quiet room",
+  fan: "Fan noise",
+  conversation: "Background conversation",
+  traffic: "Traffic noise",
+};
+
+const DISTANCES: MicDistance[] = ["15cm", "30cm", "50cm", "1m"];
+
+export function VoiceLabApp() {
+  const isDev = process.env.NODE_ENV !== "production";
+
+  const testCustomers = useMemo(() => buildIndianTestCustomers(), []);
+  const [modelStatus, setModelStatus] = useState<OfflineModelStatus>({
+    installed: false,
+    verified: false,
+    cachePresent: false,
+    record: null,
+  });
+
+  const [language, setLanguage] = useState<LanguageCode>("en-IN");
+  const [expectedCustomer, setExpectedCustomer] = useState("Ramesh");
+  const [expectedAmountInput, setExpectedAmountInput] = useState("500");
+  const [expectedType, setExpectedType] = useState<TransactionType>("credit");
+  const [expectedPhrase, setExpectedPhrase] = useState("Ramesh 500 rupees");
+  const [noiseCondition, setNoiseCondition] = useState<NoiseCondition>("quiet");
+  const [micDistance, setMicDistance] = useState<MicDistance>("15cm");
+
+  const [isListening, setIsListening] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [runs, setRuns] = useState<VoiceEvalRun[]>([]);
+
+  const sessionRef = useRef<{ stop: () => void; abort: () => void } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!isDev) return;
+    checkOfflineModelStatus().then(setModelStatus);
+    return () => {
+      sessionRef.current?.abort();
+    };
+  }, [isDev]);
+
+  const report = useMemo(() => computeVoiceEvalReport(runs), [runs]);
+
+  if (!isDev) {
+    return (
+      <main className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
+          <h1 className="text-lg font-extrabold text-slate-900">
+            Voice Lab Disabled in Production
+          </h1>
+          <p className="text-sm text-slate-600">
+            The Real Audio Testing Module is a development-only tool. Run{" "}
+            <code>npm run dev</code> to use it.
+          </p>
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 text-white text-sm font-bold px-4 py-2.5"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Back to UdhaarVoice</span>
+          </Link>
+        </div>
+      </main>
+    );
+  }
+
+  function handleRecordTap() {
+    if (isProcessing) return;
+    if (isListening) {
+      sessionRef.current?.stop();
+      return;
+    }
+
+    const expectedAmount = Number.parseFloat(expectedAmountInput);
+    if (!expectedCustomer.trim() || !Number.isFinite(expectedAmount)) {
+      setErrorMsg("Enter expected customer name and amount before recording.");
+      return;
+    }
+
+    setErrorMsg(null);
+    const session = startOfflineAudioCapture({
+      language,
+      onStart: () => setIsListening(true),
+      onAudioLevel: setAudioLevel,
+      onProcessing: () => {
+        setIsListening(false);
+        setIsProcessing(true);
+      },
+      onFinalTranscript: (transcript, diagnostics) => {
+        setIsProcessing(false);
+        const run = evaluateRealRecording({
+          language,
+          noiseCondition,
+          micDistance,
+          expectedPhrase,
+          expectedCustomer: expectedCustomer.trim(),
+          expectedAmount,
+          expectedType,
+          actualTranscript: transcript,
+          customers: testCustomers,
+          diagnostics,
+        });
+        setRuns((prev) => [run, ...prev]);
+      },
+      onError: (_code, message) => {
+        setIsListening(false);
+        setIsProcessing(false);
+        setErrorMsg(message);
+      },
+      onEnd: () => {
+        setIsListening(false);
+        setIsProcessing(false);
+        setAudioLevel(0);
+        sessionRef.current = null;
+      },
+    });
+    sessionRef.current = session;
+  }
+
+  function handleExportJson() {
+    const payload = {
+      generatedAt: new Date().toISOString(),
+      model: "Xenova/whisper-base (q8 WASM, offline)",
+      datasetSize: INDIAN_TEST_CUSTOMER_NAMES.length,
+      report,
+      runs,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `udhaarvoice-real-audio-eval-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const latestRun = runs[0] ?? null;
+
+  return (
+    <div className="min-h-screen bg-slate-50 pb-12">
+      <header className="bg-slate-900 text-white px-4 py-3">
+        <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <FlaskConical className="w-5 h-5 text-amber-400" />
+            <div>
+              <h1 className="text-base font-extrabold">
+                UdhaarVoice Real Audio Lab (Dev Only)
+              </h1>
+              <p className="text-xs text-slate-300">
+                32-Name Indian Dataset • 100% Local Offline Whisper Testing
+              </p>
+            </div>
+          </div>
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-bold"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to App</span>
+          </Link>
+        </div>
+      </header>
+
+      <main className="max-w-4xl mx-auto px-4 py-5 space-y-5">
+        <OfflineModelSetup
+          status={modelStatus}
+          onStatusChange={setModelStatus}
+        />
+
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
+          <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
+            1. Configure Test Case
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Language
+              </label>
+              <select
+                value={language}
+                onChange={(e) => setLanguage(e.target.value as LanguageCode)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold"
+              >
+                {SUPPORTED_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label} ({l.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Shop Condition
+              </label>
+              <select
+                value={noiseCondition}
+                onChange={(e) =>
+                  setNoiseCondition(e.target.value as NoiseCondition)
+                }
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold"
+              >
+                {(Object.keys(NOISE_LABELS) as NoiseCondition[]).map((k) => (
+                  <option key={k} value={k}>
+                    {NOISE_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Mic Distance
+              </label>
+              <select
+                value={micDistance}
+                onChange={(e) => setMicDistance(e.target.value as MicDistance)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold"
+              >
+                {DISTANCES.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Expected Customer (32-Name DB)
+              </label>
+              <select
+                value={expectedCustomer}
+                onChange={(e) => setExpectedCustomer(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold"
+              >
+                {INDIAN_TEST_CUSTOMER_NAMES.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Expected Amount (₹)
+              </label>
+              <input
+                type="number"
+                value={expectedAmountInput}
+                onChange={(e) => setExpectedAmountInput(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Expected Type
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExpectedType("credit")}
+                  className={`py-2 rounded-xl text-xs font-bold border ${
+                    expectedType === "credit"
+                      ? "bg-rose-600 text-white border-rose-600"
+                      : "bg-slate-50 text-slate-700 border-slate-300"
+                  }`}
+                >
+                  Credit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpectedType("payment")}
+                  className={`py-2 rounded-xl text-xs font-bold border ${
+                    expectedType === "payment"
+                      ? "bg-emerald-600 text-white border-emerald-600"
+                      : "bg-slate-50 text-slate-700 border-slate-300"
+                  }`}
+                >
+                  Payment
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {TEST_AMOUNTS.map((amt) => (
+              <button
+                key={amt}
+                type="button"
+                onClick={() => setExpectedAmountInput(String(amt))}
+                className={`text-xs px-2.5 py-1 rounded-full border font-bold ${
+                  expectedAmountInput === String(amt)
+                    ? "bg-teal-700 text-white border-teal-700"
+                    : "bg-slate-100 text-slate-700 border-slate-200"
+                }`}
+              >
+                {formatINR(amt)}
+              </button>
+            ))}
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              Expected Spoken Phrase (for word accuracy check)
+            </label>
+            <input
+              type="text"
+              value={expectedPhrase}
+              onChange={(e) => setExpectedPhrase(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div className="flex flex-col items-center pt-2 gap-2">
+            <button
+              type="button"
+              onClick={handleRecordTap}
+              disabled={!modelStatus.installed || isProcessing}
+              className={`inline-flex items-center gap-2 px-6 py-3.5 rounded-full font-bold text-sm text-white shadow-md ${
+                !modelStatus.installed
+                  ? "bg-slate-300 text-slate-600 cursor-not-allowed"
+                  : isProcessing
+                    ? "bg-amber-600"
+                    : isListening
+                      ? "bg-rose-600"
+                      : "bg-teal-700 hover:bg-teal-800"
+              }`}
+            >
+              {isProcessing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : isListening ? (
+                <Square className="w-4 h-4 fill-current" />
+              ) : (
+                <Mic className="w-4 h-4" />
+              )}
+              <span>
+                {isProcessing
+                  ? "Transcribing locally..."
+                  : isListening
+                    ? "Stop & Evaluate"
+                    : "Record Real Speech"}
+              </span>
+            </button>
+
+            {isListening && (
+              <div className="w-48 h-2 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-rose-600 transition-all duration-75"
+                  style={{ width: `${Math.max(8, Math.round(audioLevel * 100))}%` }}
+                />
+              </div>
+            )}
+
+            {errorMsg && (
+              <p className="text-xs font-semibold text-rose-700">{errorMsg}</p>
+            )}
+          </div>
+        </section>
+
+        {latestRun && (
+          <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+            <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
+              Latest Recording Comparison
+            </h2>
+            <p className="text-sm bg-slate-100 rounded-xl p-3">
+              <strong>Whisper Output:</strong> &ldquo;
+              {latestRun.actualTranscript}&rdquo;
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="p-2.5 rounded-xl border border-slate-200">
+                <span className="text-slate-500 block">Customer</span>
+                <span className="font-bold flex items-center gap-1 mt-0.5">
+                  {latestRun.nameMatched ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                  )}
+                  {latestRun.parsedCustomer || "(none)"} (
+                  {Math.round(latestRun.customerConfidence * 100)}%)
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200">
+                <span className="text-slate-500 block">Amount</span>
+                <span className="font-bold flex items-center gap-1 mt-0.5">
+                  {latestRun.amountMatched ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                  )}
+                  {latestRun.parsedAmount !== null
+                    ? formatINR(latestRun.parsedAmount)
+                    : "(none)"}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200">
+                <span className="text-slate-500 block">Type</span>
+                <span className="font-bold flex items-center gap-1 mt-0.5">
+                  {latestRun.typeMatched ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                  )}
+                  {latestRun.parsedType}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200">
+                <span className="text-slate-500 block">Word Overlap</span>
+                <span className="font-bold mt-0.5 block">
+                  {latestRun.wordMatchRate}%
+                </span>
+              </div>
+            </div>
+            {latestRun.candidateNames.length > 0 && (
+              <p className="text-xs text-slate-600">
+                <strong>Candidate matches:</strong>{" "}
+                {latestRun.candidateNames.join(", ")}
+              </p>
+            )}
+          </section>
+        )}
+
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
+              Honest Real-Audio Report ({report.overall.total} runs)
+            </h2>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleExportJson}
+                disabled={runs.length === 0}
+                className="inline-flex items-center gap-1 rounded-xl bg-teal-700 disabled:opacity-40 text-white text-xs font-bold px-3 py-2"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRuns([])}
+                disabled={runs.length === 0}
+                className="inline-flex items-center gap-1 rounded-xl bg-slate-100 disabled:opacity-40 text-slate-700 text-xs font-bold px-3 py-2"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-xs">
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+              <span className="text-slate-500 block">Word Acc</span>
+              <span className="text-lg font-extrabold">
+                {report.overall.total ? `${report.overall.wordAvgPct}%` : "—"}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+              <span className="text-slate-500 block">Name Exact</span>
+              <span className="text-lg font-extrabold">
+                {report.overall.total ? `${report.overall.namePct}%` : "—"}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+              <span className="text-slate-500 block">Name in Candidates</span>
+              <span className="text-lg font-extrabold">
+                {report.overall.total
+                  ? `${report.overall.nameOrCandidatePct}%`
+                  : "—"}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+              <span className="text-slate-500 block">Amount</span>
+              <span className="text-lg font-extrabold">
+                {report.overall.total ? `${report.overall.amountPct}%` : "—"}
+              </span>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+              <span className="text-slate-500 block">Complete Tx</span>
+              <span className="text-lg font-extrabold">
+                {report.overall.total ? `${report.overall.completePct}%` : "—"}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div>
+              <h3 className="font-bold text-slate-700 mb-1.5">By Language</h3>
+              <ul className="space-y-1">
+                {SUPPORTED_LANGUAGES.map((l) => {
+                  const b = report.byLanguage[l.code];
+                  return (
+                    <li
+                      key={l.code}
+                      className="flex justify-between bg-slate-50 rounded-lg px-2.5 py-1.5 border border-slate-200"
+                    >
+                      <span className="font-semibold">{l.label}</span>
+                      <span>
+                        {b.total === 0
+                          ? "Not tested"
+                          : `${b.total} runs • Complete ${b.completePct}%`}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+
+            <div>
+              <h3 className="font-bold text-slate-700 mb-1.5">
+                By Shop Noise Condition
+              </h3>
+              <ul className="space-y-1">
+                {(Object.keys(NOISE_LABELS) as NoiseCondition[]).map((k) => {
+                  const b = report.byNoise[k];
+                  return (
+                    <li
+                      key={k}
+                      className="flex justify-between bg-slate-50 rounded-lg px-2.5 py-1.5 border border-slate-200"
+                    >
+                      <span className="font-semibold">{NOISE_LABELS[k]}</span>
+                      <span>
+                        {b.total === 0
+                          ? "Not tested"
+                          : `${b.total} runs • Complete ${b.completePct}%`}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}

@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   BookOpen,
+  FlaskConical,
   Home,
   RotateCcw,
   Users,
@@ -13,6 +14,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import Link from "next/link";
 import { CustomerDetailModal } from "@/components/CustomerDetailModal";
 import { CustomerListSection } from "@/components/CustomerListSection";
 import { DashboardStatsCards } from "@/components/DashboardStatsCards";
@@ -409,6 +411,16 @@ export function NotebookApp() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            {process.env.NODE_ENV !== "production" && (
+              <Link
+                href="/voice-lab"
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold"
+                title="Open Real Audio Testing Lab (Dev Only)"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Voice Lab</span>
+              </Link>
+            )}
             <button
               type="button"
               onClick={() => setSoundEnabled((s) => !s)}

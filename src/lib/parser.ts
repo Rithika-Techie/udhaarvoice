@@ -535,11 +535,11 @@ export function parseVoiceTranscript(
     };
   }
 
-  if (candidates.length === 1 && candidates[0].score >= 0.78) {
+  if (candidates.length > 0) {
     return {
-      status: "clear",
-      customerName: candidates[0].customer.name,
-      matchedCustomer: candidates[0].customer,
+      status: "ambiguous_customer",
+      customerName,
+      candidateCustomers: candidates.map((c) => c.customer),
       customerCandidates: candidates,
       customerConfidence: candidates[0].score,
       amount,
@@ -547,39 +547,10 @@ export function parseVoiceTranscript(
       type,
       items,
       rawTranscript,
-    };
-  }
-
-  if (candidates.length > 1) {
-    const top = candidates[0];
-    const second = candidates[1];
-    if (top.score >= 0.9 && top.score - second.score >= 0.12) {
-      return {
-        status: "clear",
-        customerName: top.customer.name,
-        matchedCustomer: top.customer,
-        customerCandidates: candidates,
-        customerConfidence: top.score,
-        amount,
-        amountConfidence,
-        type,
-        items,
-        rawTranscript,
-      };
-    }
-
-    return {
-      status: "ambiguous_customer",
-      customerName,
-      candidateCustomers: candidates.map((c) => c.customer),
-      customerCandidates: candidates,
-      customerConfidence: top.score,
-      amount,
-      amountConfidence,
-      type,
-      items,
-      rawTranscript,
-      reason: `Multiple customers match "${customerName}". Tap the right customer.`,
+      reason:
+        candidates.length === 1
+          ? `Did you mean "${candidates[0].customer.name}"? Tap to confirm or keep "${customerName}".`
+          : `Multiple customers match "${customerName}". Tap the right customer.`,
     };
   }
 

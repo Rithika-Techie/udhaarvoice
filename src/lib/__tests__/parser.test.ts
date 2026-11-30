@@ -86,19 +86,23 @@ describe("parseVoiceTranscript", () => {
     expect(r3.amount).toBe(300);
   });
 
-  it("matches Indian names with phonetic/ASR misspellings", () => {
+  it("offers phonetic/fuzzy Indian name candidates without silently converting", () => {
     const r1 = parseVoiceTranscript("Kumaar 200 rupees", "en-IN", customers);
-    expect(r1.status).toBe("clear");
-    expect(r1.matchedCustomer?.id).toBe("c4");
+    expect(r1.status).toBe("ambiguous_customer");
+    expect(r1.customerName).toBe("Kumaar");
+    expect(r1.matchedCustomer).toBeUndefined();
+    expect(r1.candidateCustomers?.[0]?.id).toBe("c4");
 
     const r2 = parseVoiceTranscript("Laxmi paid 500", "en-IN", customers);
-    expect(r2.status).toBe("clear");
-    expect(r2.matchedCustomer?.id).toBe("c2");
+    expect(r2.status).toBe("ambiguous_customer");
+    expect(r2.customerName).toBe("Laxmi");
+    expect(r2.candidateCustomers?.[0]?.id).toBe("c2");
     expect(r2.type).toBe("payment");
 
     const r3 = parseVoiceTranscript("Venkates 1000", "en-IN", customers);
-    expect(r3.status).toBe("clear");
-    expect(r3.matchedCustomer?.id).toBe("c5");
+    expect(r3.status).toBe("ambiguous_customer");
+    expect(r3.customerName).toBe("Venkates");
+    expect(r3.candidateCustomers?.[0]?.id).toBe("c5");
     expect(r3.amount).toBe(1000);
   });
 
