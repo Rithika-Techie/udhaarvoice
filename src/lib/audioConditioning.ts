@@ -14,12 +14,12 @@ export interface ConditionedAudioResult {
 }
 
 const FRAME_MS = 20;
-const PAD_MS = 150;
+const PAD_MS = 200;
 const MIN_ACTIVE_RMS = 0.006;
 const QUIET_RMS_THRESHOLD = 0.004;
 const CLIPPING_THRESHOLD = 0.99;
-const TARGET_PEAK = 0.75;
-const MAX_GAIN = 8;
+const TARGET_PEAK = 0.65;
+const MAX_GAIN = 4;
 
 export function conditionAudioForWhisper(
   input: Float32Array,
@@ -65,10 +65,10 @@ export function conditionAudioForWhisper(
     centered[i] = input[i] - mean;
   }
 
-  // Frame-based VAD trimming to remove leading/trailing silence that causes Whisper hallucinations
+  // Frame-based VAD trimming with conservative threshold to preserve soft initial consonants
   const frameSize = Math.max(1, Math.floor((sampleRate * FRAME_MS) / 1000));
   const padSamples = Math.floor((sampleRate * PAD_MS) / 1000);
-  const activeThreshold = Math.max(MIN_ACTIVE_RMS, rmsLevel * 0.35);
+  const activeThreshold = Math.max(MIN_ACTIVE_RMS, rmsLevel * 0.22);
 
   let firstActiveSample = -1;
   let lastActiveSample = -1;

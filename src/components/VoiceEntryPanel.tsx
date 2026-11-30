@@ -453,6 +453,12 @@ export function VoiceEntryPanel({
                     })`}
               </p>
             )}
+            {lastDiagnostics?.isClipped && (
+              <p className="text-[11px] font-semibold text-amber-800">
+                Audio clipped ({lastDiagnostics.clippedSamples} samples). Hold
+                phone slightly farther away if recognition looks wrong.
+              </p>
+            )}
           </div>
         )}
       </div>

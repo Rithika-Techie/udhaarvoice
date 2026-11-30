@@ -1,5 +1,6 @@
 // ABOUTME: Parses multilingual voice transcripts into structured credit, payment, and item intents.
 // ABOUTME: Uses Indian phonetic matching, confidence scoring, and strict amount safety guards.
+import { transliterateToLatin } from "@/lib/transliterate";
 import type {
   Customer,
   CustomerCandidate,
@@ -176,13 +177,15 @@ export function normalizeDigits(input: string): string {
 }
 
 export function phoneticKey(name: string): string {
-  return name
+  return transliterateToLatin(name)
     .toLowerCase()
     .replace(/['’]s\b/g, "")
-    .replace(/[^a-z\p{L}\p{N}]/gu, "")
+    .replace(/[^a-z0-9]/g, "")
     .replace(/aa+/g, "a")
     .replace(/ee+|ea/g, "i")
     .replace(/oo+|ou/g, "u")
+    .replace(/iya/g, "ia")
+    .replace(/iy/g, "i")
     .replace(/que\b/g, "k")
     .replace(/g(?=[eiy])/g, "j")
     .replace(/(.)\1+/g, "$1")
@@ -217,6 +220,10 @@ function extractEnglishWordNumber(
   const matchedTokens: string[] = [];
 
   for (const token of tokens) {
+    if (token === "and" && found) {
+      matchedTokens.push(token);
+      continue;
+    }
     if (token in ENGLISH_NUMBER_WORDS) {
       found = true;
       matchedTokens.push(token);

@@ -166,33 +166,38 @@ describe("parseVoiceTranscript", () => {
 
   it("parses Hindi, Kannada, Tamil, and Telugu credit and payment phrases", () => {
     const hi = parseVoiceTranscript("रमेश 500 रुपये।", "hi-IN", customers);
-    expect(hi.status).toBe("clear");
+    expect(hi.status).toBe("ambiguous_customer");
     expect(hi.type).toBe("credit");
     expect(hi.amount).toBe(500);
     expect(hi.customerName).toBe("रमेश");
+    expect(hi.candidateCustomers?.[0]?.id).toBe("c1");
 
     const hiPay = parseVoiceTranscript("रमेश ने 200 दिए", "hi-IN", customers);
-    expect(hiPay.status).toBe("clear");
+    expect(hiPay.status).toBe("ambiguous_customer");
     expect(hiPay.type).toBe("payment");
     expect(hiPay.amount).toBe(200);
+    expect(hiPay.candidateCustomers?.[0]?.id).toBe("c1");
 
     const kn = parseVoiceTranscript("ರಮೇಶ್ 500 ರೂಪಾಯಿ.", "kn-IN", customers);
-    expect(kn.status).toBe("clear");
+    expect(kn.status).toBe("ambiguous_customer");
     expect(kn.type).toBe("credit");
     expect(kn.amount).toBe(500);
     expect(kn.customerName).toBe("ರಮೇಶ್");
+    expect(kn.candidateCustomers?.[0]?.id).toBe("c1");
 
     const ta = parseVoiceTranscript("ரமேஷ் 500 ரூபாய்.", "ta-IN", customers);
-    expect(ta.status).toBe("clear");
+    expect(ta.status).toBe("ambiguous_customer");
     expect(ta.type).toBe("credit");
     expect(ta.amount).toBe(500);
     expect(ta.customerName).toBe("ரமேஷ்");
+    expect(ta.candidateCustomers?.[0]?.id).toBe("c1");
 
     const te = parseVoiceTranscript("రమేష్ 250 రూపాయలు", "te-IN", customers);
-    expect(te.status).toBe("clear");
+    expect(te.status).toBe("ambiguous_customer");
     expect(te.type).toBe("credit");
     expect(te.amount).toBe(250);
     expect(te.customerName).toBe("రమేష్");
+    expect(te.candidateCustomers?.[0]?.id).toBe("c1");
   });
 
   it("normalizes regional script digits and English number words", () => {
@@ -266,5 +271,55 @@ describe("parseVoiceTranscript", () => {
     );
     expect(ambiguousType.type).toBe("credit");
     expect(ambiguousType.typeConfidence).toBe("low");
+  });
+
+  it("matches Indian-script customer transcripts against Latin customer records as candidates", () => {
+    const db = [
+      makeCustomer("c1", "Ramesh"),
+      makeCustomer("c2", "Lakshmi"),
+      makeCustomer("c3", "Suresh"),
+      makeCustomer("c4", "Kumar"),
+      makeCustomer("c5", "Meena"),
+      makeCustomer("c6", "Ramesh Kumar"),
+      makeCustomer("c7", "Priya"),
+    ];
+
+    const knRamesh = parseVoiceTranscript("ರಮೇಶ್ 500 ರೂಪಾಯಿ", "kn-IN", db);
+    expect(knRamesh.candidateCustomers?.[0]?.name).toBe("Ramesh");
+    expect(knRamesh.amount).toBe(500);
+
+    const knMulti = parseVoiceTranscript("ರಮೇಶ್ ಕುಮಾರ್ 1000 ರೂಪಾಯಿ", "kn-IN", db);
+    expect(knMulti.candidateCustomers?.[0]?.name).toBe("Ramesh Kumar");
+    expect(knMulti.amount).toBe(1000);
+
+    const taLakshmi = parseVoiceTranscript("லக்ஷ்மி 250 ரூபாய்", "ta-IN", db);
+    expect(taLakshmi.candidateCustomers?.[0]?.name).toBe("Lakshmi");
+
+    const hiSuresh = parseVoiceTranscript("सुरेश ने 200 रुपये दिए", "hi-IN", db);
+    expect(hiSuresh.candidateCustomers?.[0]?.name).toBe("Suresh");
+    expect(hiSuresh.type).toBe("payment");
+
+    const teMeena = parseVoiceTranscript("మీనా 300 రూపాయలు", "te-IN", db);
+    expect(teMeena.candidateCustomers?.[0]?.name).toBe("Meena");
+
+    const pia = parseVoiceTranscript("Pia 200 rupees", "en-IN", db);
+    expect(pia.candidateCustomers?.[0]?.name).toBe("Priya");
+
+    const wordAnd1 = parseVoiceTranscript(
+      "Meena paid one hundred and fifty rupees.",
+      "en-IN",
+      db
+    );
+    expect(wordAnd1.matchedCustomer?.name).toBe("Meena");
+    expect(wordAnd1.amount).toBe(150);
+    expect(wordAnd1.type).toBe("payment");
+
+    const wordAnd2 = parseVoiceTranscript(
+      "Lakshmi two hundred and fifty rupees.",
+      "en-IN",
+      db
+    );
+    expect(wordAnd2.matchedCustomer?.name).toBe("Lakshmi");
+    expect(wordAnd2.amount).toBe(250);
   });
 });
