@@ -186,7 +186,9 @@ export async function fetchModelDownloadInfo(): Promise<ModelDownloadInfo> {
 
 async function getTransformersModule(allowRemote: boolean) {
   const transformers = await import("@huggingface/transformers");
-  transformers.env.allowLocalModels = false;
+  // When loading from the verified browser cache (allowRemote=false),
+  // allowLocalModels must be true so Transformers.js permits local_files_only: true.
+  transformers.env.allowLocalModels = !allowRemote;
   transformers.env.allowRemoteModels = allowRemote;
   transformers.env.useBrowserCache = true;
   if (transformers.env.backends?.onnx?.wasm) {
@@ -621,12 +623,14 @@ export function startOfflineAudioCapture(
           return;
         }
 
+        let stage = "decode_16k_mono";
         try {
           callbacks.onProcessing?.();
           const blob = new Blob(chunks, {
             type: mediaRecorder?.mimeType || "audio/webm",
           });
           const samples = await decodeBlobTo16kMono(blob);
+          stage = "transcribe_offline";
           const result = await transcribeAudioSamples(
             samples,
             callbacks.language
@@ -641,6 +645,16 @@ export function startOfflineAudioCapture(
           const key =
             err instanceof Error ? err.message : "unknown";
           const mapped = mapSpeechError(key);
+          if (process.env.NODE_ENV !== "production") {
+            console.error(`[UdhaarVoice speech error at ${stage}]`, err);
+            if (mapped.code === "unknown") {
+              callbacks.onError(
+                mapped.code,
+                `${mapped.message} (${stage}: ${key})`
+              );
+              return;
+            }
+          }
           callbacks.onError(mapped.code, mapped.message);
         } finally {
           callbacks.onEnd?.();
