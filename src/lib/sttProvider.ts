@@ -64,6 +64,115 @@ export interface HybridTranscribeParams {
   ) => Promise<TranscriptionWithDiagnostics>;
 }
 
+export async function transcribeSarvamCloudOnly(params: {
+  samples: Float32Array;
+  language: LanguageCode;
+  sarvamLanguageCode?: LanguageCode | "unknown";
+  customers: Customer[];
+  mode: SarvamMode;
+  fetchImpl?: typeof fetch;
+}): Promise<TranscriptionResult> {
+  const conditioned = conditionAudioForWhisper(params.samples, 16000);
+  if (conditioned.isTooQuiet) {
+    return {
+      transcript: "",
+      provider: "sarvam",
+      language: params.language,
+      durationMs: 0,
+      error: "No speech detected (audio too quiet).",
+      metadata: { mode: params.mode },
+    };
+  }
+
+  const isOnline =
+    typeof navigator !== "undefined" ? navigator.onLine : true;
+  if (!isOnline) {
+    return {
+      transcript: "",
+      provider: "sarvam",
+      language: params.language,
+      durationMs: 0,
+      error: "Browser is offline.",
+      metadata: { mode: params.mode },
+    };
+  }
+
+  const wavBuffer = encodePcm16Wav(conditioned.samples, 16000);
+  const wavCheck = validatePcm16Wav(wavBuffer);
+  if (!wavCheck.valid) {
+    return {
+      transcript: "",
+      provider: "sarvam",
+      language: params.language,
+      durationMs: 0,
+      error: wavCheck.reason ?? "Invalid WAV audio.",
+      metadata: { mode: params.mode },
+    };
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const startedAt = Date.now();
+  try {
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([wavBuffer], { type: "audio/wav" }),
+      "recording.wav"
+    );
+    form.append("mode", params.mode);
+    form.append("language_code", params.sarvamLanguageCode ?? params.language);
+    const keyterms = selectCustomerKeyterms(params.customers);
+    if (keyterms.length > 0) {
+      form.append("keyterms", JSON.stringify(keyterms));
+    }
+
+    const res = await fetchFn("/api/stt", { method: "POST", body: form });
+    const durationMs = Date.now() - startedAt;
+
+    if (!res.ok) {
+      let errMessage = `HTTP ${res.status}`;
+      try {
+        const errJson = (await res.json()) as { message?: string; error?: string };
+        errMessage = errJson.message ?? errJson.error ?? errMessage;
+      } catch {
+        // Keep HTTP status message
+      }
+      return {
+        transcript: "",
+        provider: "sarvam",
+        language: params.language,
+        durationMs,
+        error: errMessage,
+        metadata: { mode: params.mode },
+      };
+    }
+
+    const data = (await res.json()) as {
+      transcript?: string;
+      language?: string;
+      requestId?: string;
+    };
+    const transcript = (data.transcript ?? "").trim();
+    return {
+      transcript,
+      provider: "sarvam",
+      language: data.language ?? params.language,
+      durationMs,
+      error: transcript ? undefined : "Empty transcript returned by Sarvam.",
+      metadata: { mode: params.mode, requestId: data.requestId },
+    };
+  } catch (err) {
+    return {
+      transcript: "",
+      provider: "sarvam",
+      language: params.language,
+      durationMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message : "Network error calling /api/stt",
+      metadata: { mode: params.mode },
+    };
+  }
+}
+
 export async function transcribeHybrid(
   params: HybridTranscribeParams
 ): Promise<TranscriptionResult> {

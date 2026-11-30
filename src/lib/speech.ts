@@ -525,6 +525,7 @@ export interface AudioCaptureMeta {
 export interface AudioCaptureCallbacks {
   language: LanguageCode;
   allowWithoutLocalModel?: boolean;
+  onAudioSamples?: (samples: Float32Array) => void;
   transcribeOverride?: (samples: Float32Array) => Promise<{
     transcript: string;
     diagnostics?: AudioDiagnostics;
@@ -652,6 +653,7 @@ export function startOfflineAudioCapture(
             type: mediaRecorder?.mimeType || "audio/webm",
           });
           const samples = await decodeBlobTo16kMono(blob);
+          callbacks.onAudioSamples?.(new Float32Array(samples));
           stage = callbacks.transcribeOverride
             ? "transcribe_hybrid"
             : "transcribe_offline";

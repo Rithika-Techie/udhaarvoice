@@ -21,11 +21,13 @@ import { SUPPORTED_LANGUAGES } from "@/lib/languages";
 import {
   checkOfflineModelStatus,
   startOfflineAudioCapture,
+  transcribeAudioSamples,
   type AudioCaptureMeta,
   type OfflineModelStatus,
 } from "@/lib/speech";
 import {
   transcribeHybrid,
+  transcribeSarvamCloudOnly,
   type ProviderPreference,
   type SarvamMode,
 } from "@/lib/sttProvider";
@@ -33,10 +35,12 @@ import {
   buildDefaultExpectedPhrase,
   buildIndianTestCustomers,
   computeVoiceEvalReport,
+  EVAL_PROVIDER_MODES,
   evaluateRealRecording,
   INDIAN_TEST_CUSTOMER_NAMES,
   PRESET_EVAL_CASES,
   TEST_AMOUNTS,
+  type EvalProviderMode,
   type MicDistance,
   type NoiseCondition,
   type VoiceEvalRun,
@@ -72,10 +76,16 @@ export function VoiceLabApp() {
   const [noiseCondition, setNoiseCondition] = useState<NoiseCondition>("quiet");
   const [micDistance, setMicDistance] = useState<MicDistance>("15cm");
   const [providerOption, setProviderOption] = useState<
-    "hybrid:codemix" | "hybrid:transcribe" | "hybrid:translit" | "offline-only"
-  >("hybrid:codemix");
+    | "compare-all-4"
+    | "hybrid:codemix"
+    | "hybrid:transcribe"
+    | "hybrid:translit"
+    | "offline-only"
+  >("compare-all-4");
   const [lastProviderMeta, setLastProviderMeta] =
     useState<AudioCaptureMeta | null>(null);
+  const [latestComparison, setLatestComparison] = useState<VoiceEvalRun[]>([]);
+  const lastAudioRef = useRef<Float32Array | null>(null);
 
   const activeExpectedPhrase = useCustomPhrase
     ? customPhrase
@@ -129,6 +139,105 @@ export function VoiceLabApp() {
     );
   }
 
+  async function runFourWayComparison(
+    samples: Float32Array,
+    expectedAmount: number
+  ) {
+    // Keep raw audio in memory only; pass defensive copies so no provider mutates shared samples.
+    lastAudioRef.current = new Float32Array(samples);
+    const sarvamModes: SarvamMode[] = ["transcribe", "codemix", "translit"];
+
+    const sarvamTasks = sarvamModes.map(async (mode): Promise<VoiceEvalRun> => {
+      const modeKey: EvalProviderMode = `sarvam:${mode}`;
+      const res = await transcribeSarvamCloudOnly({
+        samples: new Float32Array(samples),
+        language,
+        customers: testCustomers,
+        mode,
+      });
+      return evaluateRealRecording({
+        language,
+        noiseCondition,
+        micDistance,
+        expectedPhrase: activeExpectedPhrase,
+        expectedCustomer: expectedCustomer.trim(),
+        expectedAmount,
+        expectedType,
+        actualTranscript: res.transcript,
+        customers: testCustomers,
+        providerMode: modeKey,
+        durationMs: res.durationMs,
+        error: res.error,
+        diagnostics: res.diagnostics,
+      });
+    });
+
+    const whisperTask = (async (): Promise<VoiceEvalRun> => {
+      const startedAt = Date.now();
+      try {
+        const res = await transcribeAudioSamples(
+          new Float32Array(samples),
+          language
+        );
+        return evaluateRealRecording({
+          language,
+          noiseCondition,
+          micDistance,
+          expectedPhrase: activeExpectedPhrase,
+          expectedCustomer: expectedCustomer.trim(),
+          expectedAmount,
+          expectedType,
+          actualTranscript: res.transcript,
+          customers: testCustomers,
+          providerMode: "whisper-offline",
+          durationMs: res.diagnostics.inferenceMs,
+          diagnostics: res.diagnostics,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Offline Whisper failed.";
+        return evaluateRealRecording({
+          language,
+          noiseCondition,
+          micDistance,
+          expectedPhrase: activeExpectedPhrase,
+          expectedCustomer: expectedCustomer.trim(),
+          expectedAmount,
+          expectedType,
+          actualTranscript: "",
+          customers: testCustomers,
+          providerMode: "whisper-offline",
+          durationMs: Date.now() - startedAt,
+          error: msg,
+        });
+      }
+    })();
+
+    const settled = await Promise.allSettled([...sarvamTasks, whisperTask]);
+    const results: VoiceEvalRun[] = settled.map((item, idx) => {
+      if (item.status === "fulfilled") return item.value;
+      const fallbackMode: EvalProviderMode =
+        idx < 3 ? `sarvam:${sarvamModes[idx]}` : "whisper-offline";
+      return evaluateRealRecording({
+        language,
+        noiseCondition,
+        micDistance,
+        expectedPhrase: activeExpectedPhrase,
+        expectedCustomer: expectedCustomer.trim(),
+        expectedAmount,
+        expectedType,
+        actualTranscript: "",
+        customers: testCustomers,
+        providerMode: fallbackMode,
+        error:
+          item.reason instanceof Error ? item.reason.message : "Provider failed",
+      });
+    });
+
+    setLatestComparison(results);
+    setRuns((prev) => [...results, ...prev]);
+  }
+
   function handleRecordTap() {
     if (isProcessing) return;
     if (isListening) {
@@ -143,34 +252,60 @@ export function VoiceLabApp() {
     }
 
     setErrorMsg(null);
+    const isCompareAll = providerOption === "compare-all-4";
     const isOfflineOnly = providerOption === "offline-only";
     const preference: ProviderPreference = isOfflineOnly
       ? "offline-only"
       : "hybrid";
-    const sarvamMode: SarvamMode = isOfflineOnly
-      ? "codemix"
-      : (providerOption.split(":")[1] as SarvamMode);
+    const sarvamMode: SarvamMode =
+      isOfflineOnly || isCompareAll
+        ? "codemix"
+        : (providerOption.split(":")[1] as SarvamMode);
+
+    let capturedForComparison: Float32Array | null = null;
 
     const session = startOfflineAudioCapture({
       language,
       allowWithoutLocalModel: !isOfflineOnly,
-      transcribeOverride: (samples) =>
-        transcribeHybrid({
-          samples,
+      onAudioSamples: isCompareAll
+        ? (samples) => {
+            capturedForComparison = samples;
+          }
+        : undefined,
+      transcribeOverride: async (samples) => {
+        if (isCompareAll) {
+          return {
+            transcript: "__COMPARE_ALL_4__",
+            provider: "compare-all-4",
+          };
+        }
+        return transcribeHybrid({
+          samples: new Float32Array(samples),
           language,
           customers: testCustomers,
           mode: sarvamMode,
           preference,
-        }),
+        });
+      },
       onStart: () => setIsListening(true),
       onAudioLevel: setAudioLevel,
       onProcessing: () => {
         setIsListening(false);
         setIsProcessing(true);
       },
-      onFinalTranscript: (transcript, diagnostics, meta) => {
+      onFinalTranscript: async (transcript, diagnostics, meta) => {
+        if (isCompareAll && capturedForComparison) {
+          await runFourWayComparison(capturedForComparison, expectedAmount);
+          setIsProcessing(false);
+          return;
+        }
+
         setIsProcessing(false);
         setLastProviderMeta(meta ?? null);
+        const singleProviderMode: EvalProviderMode =
+          meta?.provider === "sarvam"
+            ? (`sarvam:${(meta.metadata?.mode as SarvamMode) ?? sarvamMode}` as EvalProviderMode)
+            : "whisper-offline";
         const run = evaluateRealRecording({
           language,
           noiseCondition,
@@ -181,8 +316,11 @@ export function VoiceLabApp() {
           expectedType,
           actualTranscript: transcript,
           customers: testCustomers,
+          providerMode: singleProviderMode,
+          durationMs: diagnostics?.inferenceMs,
           diagnostics,
         });
+        setLatestComparison([run]);
         setRuns((prev) => [run, ...prev]);
       },
       onError: (_code, message) => {
@@ -428,6 +566,7 @@ export function VoiceLabApp() {
                 onChange={(e) =>
                   setProviderOption(
                     e.target.value as
+                      | "compare-all-4"
                       | "hybrid:codemix"
                       | "hybrid:transcribe"
                       | "hybrid:translit"
@@ -436,6 +575,9 @@ export function VoiceLabApp() {
                 }
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold"
               >
+                <option value="compare-all-4">
+                  Compare All 4 Modes (Same Audio: Sarvam transcribe, codemix, translit + Whisper)
+                </option>
                 <option value="hybrid:codemix">
                   Hybrid: Sarvam Saaras v4 (codemix) → Whisper fallback
                 </option>
@@ -490,9 +632,12 @@ export function VoiceLabApp() {
             <button
               type="button"
               onClick={handleRecordTap}
-              disabled={!modelStatus.installed || isProcessing}
+              disabled={
+                (providerOption === "offline-only" && !modelStatus.installed) ||
+                isProcessing
+              }
               className={`inline-flex items-center gap-2 px-6 py-3.5 rounded-full font-bold text-sm text-white shadow-md ${
-                !modelStatus.installed
+                providerOption === "offline-only" && !modelStatus.installed
                   ? "bg-slate-300 text-slate-600 cursor-not-allowed"
                   : isProcessing
                     ? "bg-amber-600"
@@ -607,6 +752,110 @@ export function VoiceLabApp() {
           </section>
         )}
 
+        {latestComparison.length > 0 && (
+          <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+            <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
+              Latest Recording Comparison ({latestComparison.length} provider
+              {latestComparison.length > 1 ? "s" : ""})
+            </h2>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-2 font-bold">Provider / Mode</th>
+                    <th className="py-2 px-2 font-bold">Transcript</th>
+                    <th className="py-2 px-2 font-bold">Time</th>
+                    <th className="py-2 px-2 font-bold">Word</th>
+                    <th className="py-2 px-2 font-bold">Name</th>
+                    <th className="py-2 px-2 font-bold">Amount</th>
+                    <th className="py-2 px-2 font-bold">Type</th>
+                    <th className="py-2 pl-2 font-bold">Complete</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {latestComparison.map((row) => (
+                    <tr key={row.id} className="align-top">
+                      <td className="py-2 pr-2 font-bold text-slate-900 whitespace-nowrap">
+                        {row.providerMode ?? "single"}
+                      </td>
+                      <td className="py-2 px-2 text-slate-800 max-w-[220px]">
+                        {row.error ? (
+                          <span className="text-rose-700 font-semibold">
+                            Error: {row.error}
+                          </span>
+                        ) : (
+                          <span>&ldquo;{row.actualTranscript}&rdquo;</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 whitespace-nowrap text-slate-600">
+                        {row.durationMs !== undefined
+                          ? `${row.durationMs} ms`
+                          : "—"}
+                      </td>
+                      <td className="py-2 px-2 font-semibold">
+                        {row.error ? "—" : `${row.wordMatchRate}%`}
+                      </td>
+                      <td className="py-2 px-2 whitespace-nowrap">
+                        {row.error ? (
+                          "—"
+                        ) : (
+                          <span className="inline-flex items-center gap-1">
+                            {row.nameMatched ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                            )}
+                            {row.parsedCustomer || "(none)"}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 whitespace-nowrap">
+                        {row.error ? (
+                          "—"
+                        ) : (
+                          <span className="inline-flex items-center gap-1">
+                            {row.amountMatched ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                            )}
+                            {row.parsedAmount !== null
+                              ? formatINR(row.parsedAmount)
+                              : "(none)"}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 whitespace-nowrap">
+                        {row.error ? (
+                          "—"
+                        ) : (
+                          <span className="inline-flex items-center gap-1">
+                            {row.typeMatched ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                            )}
+                            {row.parsedType}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pl-2 whitespace-nowrap font-bold">
+                        {row.error ? (
+                          <span className="text-rose-700">Failed</span>
+                        ) : row.completeMatched ? (
+                          <span className="text-emerald-700">PASS</span>
+                        ) : (
+                          <span className="text-rose-700">FAIL</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
         <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
@@ -624,7 +873,10 @@ export function VoiceLabApp() {
               </button>
               <button
                 type="button"
-                onClick={() => setRuns([])}
+                onClick={() => {
+                  setRuns([]);
+                  setLatestComparison([]);
+                }}
                 disabled={runs.length === 0}
                 className="inline-flex items-center gap-1 rounded-xl bg-slate-100 disabled:opacity-40 text-slate-700 text-xs font-bold px-3 py-2"
               >
@@ -669,7 +921,33 @@ export function VoiceLabApp() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div>
+              <h3 className="font-bold text-slate-700 mb-1.5">
+                By Provider &amp; Mode
+              </h3>
+              <ul className="space-y-1">
+                {EVAL_PROVIDER_MODES.map((mode) => {
+                  const b = report.byProviderMode[mode];
+                  return (
+                    <li
+                      key={mode}
+                      className="flex justify-between bg-slate-50 rounded-lg px-2.5 py-1.5 border border-slate-200"
+                    >
+                      <span className="font-semibold">{mode}</span>
+                      <span>
+                        {b.total === 0
+                          ? "Not tested"
+                          : `${b.total} runs • Complete ${b.completePct}%${
+                              b.errorCount ? ` (${b.errorCount} err)` : ""
+                            }`}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+
             <div>
               <h3 className="font-bold text-slate-700 mb-1.5">By Language</h3>
               <ul className="space-y-1">

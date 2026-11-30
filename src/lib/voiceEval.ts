@@ -12,6 +12,19 @@ export type NoiseCondition = "quiet" | "fan" | "conversation" | "traffic";
 
 export type MicDistance = "15cm" | "30cm" | "50cm" | "1m";
 
+export type EvalProviderMode =
+  | "sarvam:transcribe"
+  | "sarvam:codemix"
+  | "sarvam:translit"
+  | "whisper-offline";
+
+export const EVAL_PROVIDER_MODES: EvalProviderMode[] = [
+  "sarvam:transcribe",
+  "sarvam:codemix",
+  "sarvam:translit",
+  "whisper-offline",
+];
+
 export const INDIAN_TEST_CUSTOMER_NAMES: string[] = [
   "Ramesh",
   "Ramesh Kumar",
@@ -221,6 +234,9 @@ export interface VoiceEvalRun {
   amountMatched: boolean;
   typeMatched: boolean;
   completeMatched: boolean;
+  providerMode?: EvalProviderMode;
+  durationMs?: number;
+  error?: string;
   diagnostics?: AudioDiagnostics;
 }
 
@@ -275,8 +291,42 @@ export function evaluateRealRecording(params: {
   expectedType: TransactionType;
   actualTranscript: string;
   customers: Customer[];
+  providerMode?: EvalProviderMode;
+  durationMs?: number;
+  error?: string;
   diagnostics?: AudioDiagnostics;
 }): VoiceEvalRun {
+  if (params.error && !params.actualTranscript.trim()) {
+    return {
+      id: `eval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      recordedAt: new Date().toISOString(),
+      language: params.language,
+      noiseCondition: params.noiseCondition,
+      micDistance: params.micDistance,
+      expectedPhrase: params.expectedPhrase,
+      expectedCustomer: params.expectedCustomer,
+      expectedAmount: params.expectedAmount,
+      expectedType: params.expectedType,
+      actualTranscript: "",
+      parsedCustomer: "",
+      candidateNames: [],
+      customerConfidence: 0,
+      parsedAmount: null,
+      amountConfidence: "low",
+      parsedType: "credit",
+      wordMatchRate: 0,
+      nameMatched: false,
+      nameInCandidates: false,
+      amountMatched: false,
+      typeMatched: false,
+      completeMatched: false,
+      providerMode: params.providerMode,
+      durationMs: params.durationMs,
+      error: params.error,
+      diagnostics: params.diagnostics,
+    };
+  }
+
   const parsed = parseVoiceTranscript(
     params.actualTranscript,
     params.language,
@@ -328,12 +378,16 @@ export function evaluateRealRecording(params: {
     amountMatched,
     typeMatched,
     completeMatched,
+    providerMode: params.providerMode,
+    durationMs: params.durationMs,
+    error: params.error,
     diagnostics: params.diagnostics,
   };
 }
 
 export interface BucketAccuracy {
   total: number;
+  errorCount: number;
   wordAvgPct: number;
   namePct: number;
   nameOrCandidatePct: number;
@@ -346,6 +400,7 @@ function summarizeBucket(runs: VoiceEvalRun[]): BucketAccuracy {
   if (runs.length === 0) {
     return {
       total: 0,
+      errorCount: 0,
       wordAvgPct: 0,
       namePct: 0,
       nameOrCandidatePct: 0,
@@ -358,6 +413,7 @@ function summarizeBucket(runs: VoiceEvalRun[]): BucketAccuracy {
   const wordSum = runs.reduce((acc, r) => acc + r.wordMatchRate, 0);
   return {
     total: runs.length,
+    errorCount: runs.filter((r) => Boolean(r.error)).length,
     wordAvgPct: Math.round(wordSum / runs.length),
     namePct: pct(runs.filter((r) => r.nameMatched).length),
     nameOrCandidatePct: pct(runs.filter((r) => r.nameInCandidates).length),
@@ -371,6 +427,7 @@ export interface VoiceEvalSummaryReport {
   overall: BucketAccuracy;
   byLanguage: Record<LanguageCode, BucketAccuracy>;
   byNoise: Record<NoiseCondition, BucketAccuracy>;
+  byProviderMode: Record<EvalProviderMode, BucketAccuracy>;
 }
 
 export function computeVoiceEvalReport(
@@ -402,9 +459,17 @@ export function computeVoiceEvalReport(
     );
   }
 
+  const byProviderMode = {} as Record<EvalProviderMode, BucketAccuracy>;
+  for (const mode of EVAL_PROVIDER_MODES) {
+    byProviderMode[mode] = summarizeBucket(
+      runs.filter((r) => r.providerMode === mode)
+    );
+  }
+
   return {
     overall: summarizeBucket(runs),
     byLanguage,
     byNoise,
+    byProviderMode,
   };
 }

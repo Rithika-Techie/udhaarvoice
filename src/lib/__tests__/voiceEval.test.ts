@@ -94,4 +94,60 @@ describe("voiceEval", () => {
     expect(report.byLanguage["hi-IN"].total).toBe(0);
     expect(report.byNoise.quiet.completePct).toBe(100);
   });
+
+  it("aggregates byProviderMode, tracks failed provider runs, and stays backward compatible with legacy records", () => {
+    const db = buildIndianTestCustomers();
+
+    const sarvamPass = evaluateRealRecording({
+      language: "en-IN",
+      noiseCondition: "quiet",
+      micDistance: "15cm",
+      expectedPhrase: "Ramesh 500 rupees credit",
+      expectedCustomer: "Ramesh",
+      expectedAmount: 500,
+      expectedType: "credit",
+      actualTranscript: "Ramesh 500 rupees credit",
+      customers: db,
+      providerMode: "sarvam:codemix",
+      durationMs: 850,
+    });
+
+    const sarvamFailed = evaluateRealRecording({
+      language: "en-IN",
+      noiseCondition: "quiet",
+      micDistance: "15cm",
+      expectedPhrase: "Ramesh 500 rupees credit",
+      expectedCustomer: "Ramesh",
+      expectedAmount: 500,
+      expectedType: "credit",
+      actualTranscript: "",
+      customers: db,
+      providerMode: "sarvam:transcribe",
+      durationMs: 120,
+      error: "HTTP 429 rate limit",
+    });
+
+    // Legacy record without providerMode / error fields
+    const legacyRun = evaluateRealRecording({
+      language: "en-IN",
+      noiseCondition: "fan",
+      micDistance: "30cm",
+      expectedPhrase: "Kumar paid 200 rupees",
+      expectedCustomer: "Kumar",
+      expectedAmount: 200,
+      expectedType: "payment",
+      actualTranscript: "Kumar paid 200 rupees",
+      customers: db,
+    });
+
+    const report = computeVoiceEvalReport([sarvamPass, sarvamFailed, legacyRun]);
+    expect(report.overall.total).toBe(3);
+    expect(report.overall.errorCount).toBe(1);
+    expect(report.byProviderMode["sarvam:codemix"].total).toBe(1);
+    expect(report.byProviderMode["sarvam:codemix"].completePct).toBe(100);
+    expect(report.byProviderMode["sarvam:transcribe"].total).toBe(1);
+    expect(report.byProviderMode["sarvam:transcribe"].errorCount).toBe(1);
+    expect(report.byProviderMode["sarvam:transcribe"].completePct).toBe(0);
+    expect(report.byProviderMode["whisper-offline"].total).toBe(0);
+  });
 });
