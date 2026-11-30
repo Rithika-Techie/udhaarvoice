@@ -1,32 +1,33 @@
-// ABOUTME: Unit tests for multilingual voice transaction parsing across 5 Indian languages.
-// ABOUTME: Tests credit/payment detection, numeral normalization, fuzzy matching, and error cases.
+// ABOUTME: Unit tests for multilingual voice transaction parsing, phonetics, and amounts.
+// ABOUTME: Verifies Indian name matching, 50-10000 amounts, item extraction, and safety guards.
 import { describe, expect, it } from "vitest";
-import { parseVoiceTranscript } from "@/lib/parser";
+import { parseVoiceTranscript, phoneticKey } from "@/lib/parser";
 import type { Customer } from "@/types/ledger";
 
+const makeCustomer = (id: string, name: string): Customer => ({
+  id,
+  name,
+  normalizedName: name.toLowerCase(),
+  createdAt: "2026-11-30T08:00:00.000Z",
+  updatedAt: "2026-11-30T08:00:00.000Z",
+});
+
 const customers: Customer[] = [
-  {
-    id: "c1",
-    name: "Ramesh",
-    normalizedName: "ramesh",
-    createdAt: "2026-11-30T08:00:00.000Z",
-    updatedAt: "2026-11-30T08:00:00.000Z",
-  },
-  {
-    id: "c2",
-    name: "Lakshmi",
-    normalizedName: "lakshmi",
-    createdAt: "2026-11-30T08:00:00.000Z",
-    updatedAt: "2026-11-30T08:00:00.000Z",
-  },
-  {
-    id: "c3",
-    name: "Suresh",
-    normalizedName: "suresh",
-    createdAt: "2026-11-30T08:00:00.000Z",
-    updatedAt: "2026-11-30T08:00:00.000Z",
-  },
+  makeCustomer("c1", "Ramesh"),
+  makeCustomer("c2", "Lakshmi"),
+  makeCustomer("c3", "Suresh"),
+  makeCustomer("c4", "Kumar"),
+  makeCustomer("c5", "Venkatesh"),
+  makeCustomer("c6", "Ganesh"),
 ];
+
+describe("phoneticKey", () => {
+  it("normalizes Indian phonetic spelling variations", () => {
+    expect(phoneticKey("Ramesh")).toBe(phoneticKey("Rameshh"));
+    expect(phoneticKey("Kumar")).toBe(phoneticKey("Kumaar"));
+    expect(phoneticKey("Lakshmi")).toBe(phoneticKey("Laxmi"));
+  });
+});
 
 describe("parseVoiceTranscript", () => {
   it("parses English credit phrases", () => {
@@ -35,6 +36,7 @@ describe("parseVoiceTranscript", () => {
     expect(res1.type).toBe("credit");
     expect(res1.amount).toBe(500);
     expect(res1.matchedCustomer?.id).toBe("c1");
+    expect(res1.customerConfidence).toBeGreaterThanOrEqual(0.9);
 
     const res2 = parseVoiceTranscript("Add 300 to Lakshmi", "en-IN", customers);
     expect(res2.status).toBe("clear");
@@ -55,6 +57,51 @@ describe("parseVoiceTranscript", () => {
     expect(res4.matchedCustomer?.id).toBe("c2");
   });
 
+  it("handles trailing Whisper noise tokens like 'Ramesh E' without creating fake customers", () => {
+    const res = parseVoiceTranscript("Ramesh E 500 rupees", "en-IN", customers);
+    expect(res.status).toBe("clear");
+    expect(res.matchedCustomer?.id).toBe("c1");
+    expect(res.customerName).toBe("Ramesh");
+    expect(res.amount).toBe(500);
+  });
+
+  it("distinguishes Ramesh, Ramesh Kumar, and Kumar accurately", () => {
+    const db = [
+      makeCustomer("c1", "Ramesh"),
+      makeCustomer("c2", "Ramesh Kumar"),
+      makeCustomer("c3", "Kumar"),
+    ];
+
+    const r1 = parseVoiceTranscript("Ramesh 500 rupees credit", "en-IN", db);
+    expect(r1.status).toBe("clear");
+    expect(r1.matchedCustomer?.id).toBe("c1");
+
+    const r2 = parseVoiceTranscript("Ramesh Kumar 500 rupees", "en-IN", db);
+    expect(r2.status).toBe("clear");
+    expect(r2.matchedCustomer?.id).toBe("c2");
+
+    const r3 = parseVoiceTranscript("Add 300 rupees to Kumar's account", "en-IN", db);
+    expect(r3.status).toBe("clear");
+    expect(r3.matchedCustomer?.id).toBe("c3");
+    expect(r3.amount).toBe(300);
+  });
+
+  it("matches Indian names with phonetic/ASR misspellings", () => {
+    const r1 = parseVoiceTranscript("Kumaar 200 rupees", "en-IN", customers);
+    expect(r1.status).toBe("clear");
+    expect(r1.matchedCustomer?.id).toBe("c4");
+
+    const r2 = parseVoiceTranscript("Laxmi paid 500", "en-IN", customers);
+    expect(r2.status).toBe("clear");
+    expect(r2.matchedCustomer?.id).toBe("c2");
+    expect(r2.type).toBe("payment");
+
+    const r3 = parseVoiceTranscript("Venkates 1000", "en-IN", customers);
+    expect(r3.status).toBe("clear");
+    expect(r3.matchedCustomer?.id).toBe("c5");
+    expect(r3.amount).toBe(1000);
+  });
+
   it("parses English payment phrases", () => {
     const res1 = parseVoiceTranscript("Ramesh paid 200", "en-IN", customers);
     expect(res1.status).toBe("clear");
@@ -67,6 +114,50 @@ describe("parseVoiceTranscript", () => {
     expect(res2.type).toBe("payment");
     expect(res2.amount).toBe(500);
     expect(res2.matchedCustomer?.id).toBe("c2");
+  });
+
+  it("parses all key rupee amounts from 50 to 10000 accurately", () => {
+    const cases: Array<[string, number]> = [
+      ["Ramesh 50", 50],
+      ["Ramesh 100", 100],
+      ["Ramesh 200", 200],
+      ["Ramesh 500", 500],
+      ["Ramesh 1,000", 1000],
+      ["Ramesh 1,500", 1500],
+      ["Ramesh 2,000", 2000],
+      ["Ramesh 5,000", 5000],
+      ["Ramesh 10,000", 10000],
+      ["Ramesh fifteen hundred rupees", 1500],
+      ["Ramesh one thousand five hundred rupees", 1500],
+      ["Ramesh five thousand rupees", 5000],
+      ["Ramesh ten thousand rupees", 10000],
+    ];
+
+    for (const [phrase, expectedAmount] of cases) {
+      const res = parseVoiceTranscript(phrase, "en-IN", customers);
+      expect(res.status).toBe("clear");
+      expect(res.amount).toBe(expectedAmount);
+      expect(res.amountConfidence).toBe("high");
+    }
+  });
+
+  it("extracts item descriptions when spoken with total", () => {
+    const res = parseVoiceTranscript(
+      "Ramesh took rice and oil, total 500 rupees, credit.",
+      "en-IN",
+      customers
+    );
+    expect(res.status).toBe("clear");
+    expect(res.matchedCustomer?.id).toBe("c1");
+    expect(res.amount).toBe(500);
+    expect(res.type).toBe("credit");
+    expect(res.items).toBe("rice and oil");
+  });
+
+  it("rejects ambiguous multiple numbers as uncertain amount", () => {
+    const res = parseVoiceTranscript("Ramesh 500 5000", "en-IN", customers);
+    expect(res.status).toBe("unclear_amount");
+    expect(res.amountConfidence).toBe("low");
   });
 
   it("parses Hindi, Kannada, Tamil, and Telugu credit and payment phrases", () => {
@@ -120,31 +211,11 @@ describe("parseVoiceTranscript", () => {
 
   it("flags ambiguous customers when multiple similar names exist", () => {
     const similarCustomers: Customer[] = [
-      ...customers,
-      {
-        id: "c4",
-        name: "Ramesh Kumar",
-        normalizedName: "ramesh kumar",
-        createdAt: "2026-11-30T08:00:00.000Z",
-        updatedAt: "2026-11-30T08:00:00.000Z",
-      },
-      {
-        id: "c5",
-        name: "Ramesh Babu",
-        normalizedName: "ramesh babu",
-        createdAt: "2026-11-30T08:00:00.000Z",
-        updatedAt: "2026-11-30T08:00:00.000Z",
-      },
+      makeCustomer("c4", "Ramesh Kumar"),
+      makeCustomer("c5", "Ramesh Babu"),
     ];
 
-    const res = parseVoiceTranscript("Ramesh 400", "en-IN", similarCustomers);
-    expect(res.status).toBe("clear");
-    expect(res.matchedCustomer?.id).toBe("c1");
-
-    const partial = parseVoiceTranscript("Rames 400", "en-IN", [
-      similarCustomers[3],
-      similarCustomers[4],
-    ]);
+    const partial = parseVoiceTranscript("Rames 400", "en-IN", similarCustomers);
     expect(partial.status).toBe("ambiguous_customer");
     expect(partial.candidateCustomers?.length).toBe(2);
   });

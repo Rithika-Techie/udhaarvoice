@@ -1,10 +1,12 @@
-// ABOUTME: Renders the primary tap-to-record offline microphone workflow for shopkeepers.
-// ABOUTME: Integrates first-time Whisper model setup, local transcription, and manual fallback.
+// ABOUTME: Renders the tap-to-record offline microphone workflow with safe confirmation preview.
+// ABOUTME: Displays live audio level, mic positioning tips, candidate selection, and diagnostics.
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
+  Activity,
   AlertCircle,
+  Check,
   CheckCircle2,
   Keyboard,
   Loader2,
@@ -23,6 +25,7 @@ import {
   type SpeechErrorCode,
 } from "@/lib/speech";
 import type {
+  AudioDiagnostics,
   Customer,
   LanguageCode,
   ParsedTransactionIntent,
@@ -36,13 +39,31 @@ export interface LastSavedFeedback {
   isNewCustomer: boolean;
 }
 
+export interface VoicePreviewDraft {
+  intent: ParsedTransactionIntent;
+  selectedCustomer: Customer | null;
+  customerName: string;
+  amount: number | null;
+  type: TransactionType;
+  items?: string;
+  diagnostics?: AudioDiagnostics;
+}
+
 interface VoiceEntryPanelProps {
   language: LanguageCode;
   customers: Customer[];
-  onTranscriptCaptured: (transcript: string) => Promise<{
-    autoSaved?: LastSavedFeedback;
-    intent?: ParsedTransactionIntent;
-    errorMessage?: string;
+  onParseTranscript: (transcript: string) => ParsedTransactionIntent;
+  onConfirmVoiceDraft: (draft: {
+    selectedCustomer: Customer | null;
+    customerName: string;
+    amount: number;
+    type: TransactionType;
+    items?: string;
+    rawTranscript: string;
+    forceDuplicate?: boolean;
+    allowOverpaymentAdjustment?: boolean;
+  }) => Promise<{
+    saved?: LastSavedFeedback;
     duplicateCandidate?: {
       customerName: string;
       amount: number;
@@ -55,24 +76,8 @@ interface VoiceEntryPanelProps {
       currentBalance: number;
       rawTranscript: string;
     };
+    errorMessage?: string;
   }>;
-  onResolveAmbiguousCustomer: (
-    customer: Customer,
-    amount: number,
-    type: TransactionType,
-    rawTranscript: string
-  ) => Promise<void>;
-  onForceSaveDuplicate: (candidate: {
-    customerName: string;
-    amount: number;
-    type: TransactionType;
-    rawTranscript: string;
-  }) => Promise<void>;
-  onConfirmOverpayment: (candidate: {
-    customerName: string;
-    amount: number;
-    rawTranscript: string;
-  }) => Promise<void>;
   onOpenManualEntry: (prefill?: {
     customerName?: string;
     amount?: number | null;
@@ -87,10 +92,9 @@ const getServerAudioSupportSnapshot = () => true;
 
 export function VoiceEntryPanel({
   language,
-  onTranscriptCaptured,
-  onResolveAmbiguousCustomer,
-  onForceSaveDuplicate,
-  onConfirmOverpayment,
+  customers,
+  onParseTranscript,
+  onConfirmVoiceDraft,
   onOpenManualEntry,
 }: VoiceEntryPanelProps) {
   const audioSupported = useSyncExternalStore(
@@ -108,14 +112,21 @@ export function VoiceEntryPanel({
   const [checkingModel, setCheckingModel] = useState(true);
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [recognizedText, setRecognizedText] = useState("");
   const [lastSaved, setLastSaved] = useState<LastSavedFeedback | null>(null);
+  const [previewDraft, setPreviewDraft] = useState<VoicePreviewDraft | null>(
+    null
+  );
+  const [editAmountInput, setEditAmountInput] = useState("");
+  const [editNameInput, setEditNameInput] = useState("");
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [lastDiagnostics, setLastDiagnostics] =
+    useState<AudioDiagnostics | null>(null);
   const [errorBanner, setErrorBanner] = useState<{
     code?: SpeechErrorCode;
     message: string;
   } | null>(null);
-  const [pendingIntent, setPendingIntent] =
-    useState<ParsedTransactionIntent | null>(null);
   const [duplicatePrompt, setDuplicatePrompt] = useState<{
     customerName: string;
     amount: number;
@@ -147,7 +158,7 @@ export function VoiceEntryPanel({
 
   function clearTransientPrompts() {
     setErrorBanner(null);
-    setPendingIntent(null);
+    setPreviewDraft(null);
     setDuplicatePrompt(null);
     setOverpaymentPrompt(null);
   }
@@ -177,34 +188,40 @@ export function VoiceEntryPanel({
       onStart: () => {
         setIsListening(true);
       },
+      onAudioLevel: (level) => {
+        setAudioLevel(level);
+      },
       onProcessing: () => {
         setIsListening(false);
         setIsProcessing(true);
       },
-      onFinalTranscript: async (finalText) => {
+      onFinalTranscript: (finalText, diagnostics) => {
         setRecognizedText(finalText);
+        if (diagnostics) setLastDiagnostics(diagnostics);
         setIsProcessing(false);
-        const result = await onTranscriptCaptured(finalText);
 
-        if (result.autoSaved) {
-          setLastSaved(result.autoSaved);
+        const intent = onParseTranscript(finalText);
+        if (intent.status === "empty") {
+          setErrorBanner({
+            code: "no-speech",
+            message: intent.reason ?? "No speech detected. Tap to try again.",
+          });
           return;
         }
-        if (result.duplicateCandidate) {
-          setDuplicatePrompt(result.duplicateCandidate);
-          return;
-        }
-        if (result.overpaymentCandidate) {
-          setOverpaymentPrompt(result.overpaymentCandidate);
-          return;
-        }
-        if (result.intent) {
-          setPendingIntent(result.intent);
-          return;
-        }
-        if (result.errorMessage) {
-          setErrorBanner({ message: result.errorMessage });
-        }
+
+        setEditAmountInput(
+          intent.amount !== null ? String(intent.amount) : ""
+        );
+        setEditNameInput(intent.customerName);
+        setPreviewDraft({
+          intent,
+          selectedCustomer: intent.matchedCustomer ?? null,
+          customerName: intent.customerName,
+          amount: intent.amount,
+          type: intent.type,
+          items: intent.items,
+          diagnostics,
+        });
       },
       onError: (code, message) => {
         setIsListening(false);
@@ -216,6 +233,7 @@ export function VoiceEntryPanel({
       onEnd: () => {
         setIsListening(false);
         setIsProcessing(false);
+        setAudioLevel(0);
         activeSessionRef.current = null;
       },
     });
@@ -223,7 +241,74 @@ export function VoiceEntryPanel({
     activeSessionRef.current = session;
   }
 
+  async function handleConfirmDraft(
+    opts: {
+      forceDuplicate?: boolean;
+      allowOverpaymentAdjustment?: boolean;
+    } = {}
+  ) {
+    if (!previewDraft) return;
+    const parsedAmount = Number.parseFloat(editAmountInput);
+    const finalName = previewDraft.selectedCustomer
+      ? previewDraft.selectedCustomer.name
+      : editNameInput.trim();
+
+    if (finalName.length < 2) {
+      setErrorBanner({
+        message: "Select an existing customer or enter a valid name.",
+      });
+      return;
+    }
+
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setErrorBanner({
+        message: "Enter a valid rupee amount greater than ₹0.",
+      });
+      return;
+    }
+
+    const res = await onConfirmVoiceDraft({
+      selectedCustomer: previewDraft.selectedCustomer,
+      customerName: finalName,
+      amount: parsedAmount,
+      type: previewDraft.type,
+      items: previewDraft.items,
+      rawTranscript: previewDraft.intent.rawTranscript,
+      forceDuplicate: opts.forceDuplicate,
+      allowOverpaymentAdjustment: opts.allowOverpaymentAdjustment,
+    });
+
+    if (res.saved) {
+      setLastSaved(res.saved);
+      setPreviewDraft(null);
+      setErrorBanner(null);
+      return;
+    }
+    if (res.duplicateCandidate) {
+      setDuplicatePrompt(res.duplicateCandidate);
+      return;
+    }
+    if (res.overpaymentCandidate) {
+      setOverpaymentPrompt(res.overpaymentCandidate);
+      return;
+    }
+    if (res.errorMessage) {
+      setErrorBanner({ message: res.errorMessage });
+    }
+  }
+
   const micDisabled = !audioSupported || isProcessing;
+  const isNameUncertain =
+    previewDraft !== null &&
+    (previewDraft.intent.status === "ambiguous_customer" ||
+      previewDraft.intent.status === "unclear_name" ||
+      (!previewDraft.selectedCustomer &&
+        previewDraft.intent.customerConfidence < 0.8));
+  const isAmountUncertain =
+    previewDraft !== null &&
+    (previewDraft.intent.status === "unclear_amount" ||
+      previewDraft.intent.amountConfidence === "low" ||
+      previewDraft.amount === null);
 
   return (
     <section
@@ -240,6 +325,9 @@ export function VoiceEntryPanel({
       <div className="flex flex-col items-center text-center">
         <p className="text-xs font-bold uppercase tracking-wider text-teal-800 mb-1">
           Tap Mic &amp; Speak Once (Offline)
+        </p>
+        <p className="text-xs text-slate-500 mb-2">
+          Hold phone 15–25 cm away • Speak clearly in one short phrase
         </p>
         <p className="text-sm text-slate-600 mb-4">
           Example:{" "}
@@ -282,6 +370,20 @@ export function VoiceEntryPanel({
           )}
         </button>
 
+        {isListening && (
+          <div className="mt-3 w-48 space-y-1">
+            <div className="h-2 w-full bg-slate-200 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-rose-600 transition-all duration-75"
+                style={{ width: `${Math.max(8, Math.round(audioLevel * 100))}%` }}
+              />
+            </div>
+            <p className="text-[11px] font-semibold text-rose-700">
+              Mic level {audioLevel > 0.15 ? "good" : "speak closer"}
+            </p>
+          </div>
+        )}
+
         <p className="mt-3 text-sm font-bold text-slate-800">
           {!audioSupported
             ? "Microphone recording not supported in this browser"
@@ -290,7 +392,7 @@ export function VoiceEntryPanel({
               : isProcessing
                 ? "Understanding speech locally..."
                 : isListening
-                  ? "Listening... Tap to stop & save"
+                  ? "Listening... Tap to stop"
                   : "Tap microphone to record"}
         </p>
 
@@ -302,45 +404,216 @@ export function VoiceEntryPanel({
         )}
       </div>
 
-      {lastSaved &&
-        !isListening &&
-        !isProcessing &&
-        !errorBanner &&
-        !pendingIntent && (
+      {previewDraft && (
+        <div
+          role="region"
+          aria-label="Transaction confirmation preview"
+          className={`rounded-2xl border-2 p-4 text-left space-y-3 ${
+            isNameUncertain || isAmountUncertain
+              ? "bg-amber-50 border-amber-400"
+              : "bg-teal-50/70 border-teal-400"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+              {isNameUncertain || isAmountUncertain
+                ? "Check Highlighted Field Before Saving"
+                : "Confirm Entry"}
+            </span>
+            <span className="text-[11px] font-semibold text-slate-600">
+              Match:{" "}
+              {Math.round(previewDraft.intent.customerConfidence * 100)}%
+            </span>
+          </div>
+
           <div
-            role="status"
-            className="rounded-2xl bg-emerald-50 border border-emerald-300 p-3.5 text-emerald-950"
+            className={`rounded-xl p-2.5 border ${
+              isNameUncertain
+                ? "bg-white border-amber-500 ring-2 ring-amber-200"
+                : "bg-white border-slate-200"
+            }`}
           >
-            <div className="flex items-start gap-2.5">
-              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-              <div className="flex-1 text-left">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-base">
-                    {lastSaved.transaction.customerName}
-                  </span>
-                  <span
-                    className={`text-xs font-bold px-2 py-0.5 rounded-full ${
-                      lastSaved.transaction.type === "credit"
-                        ? "bg-rose-100 text-rose-800"
-                        : "bg-emerald-200 text-emerald-900"
-                    }`}
-                  >
-                    {lastSaved.transaction.type === "credit"
-                      ? `+ ${formatINR(lastSaved.transaction.amount)} Credit`
-                      : `- ${formatINR(lastSaved.transaction.amount)} Paid`}
-                  </span>
+            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+              Customer {isNameUncertain ? "(Verify)" : ""}
+            </label>
+            <input
+              type="text"
+              value={
+                previewDraft.selectedCustomer
+                  ? previewDraft.selectedCustomer.name
+                  : editNameInput
+              }
+              onChange={(e) => {
+                setPreviewDraft({
+                  ...previewDraft,
+                  selectedCustomer: null,
+                });
+                setEditNameInput(e.target.value);
+              }}
+              placeholder="Customer name"
+              className="w-full text-base font-bold text-slate-900 focus:outline-none"
+            />
+            {previewDraft.intent.customerCandidates &&
+              previewDraft.intent.customerCandidates.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {previewDraft.intent.customerCandidates
+                    .slice(0, 4)
+                    .map(({ customer, score }) => {
+                      const active =
+                        previewDraft.selectedCustomer?.id === customer.id;
+                      return (
+                        <button
+                          key={customer.id}
+                          type="button"
+                          onClick={() => {
+                            setPreviewDraft({
+                              ...previewDraft,
+                              selectedCustomer: customer,
+                              customerName: customer.name,
+                            });
+                            setEditNameInput(customer.name);
+                          }}
+                          className={`text-xs px-2.5 py-1 rounded-full font-bold border ${
+                            active
+                              ? "bg-teal-700 text-white border-teal-700"
+                              : "bg-slate-100 text-slate-800 border-slate-300"
+                          }`}
+                        >
+                          {customer.name} ({Math.round(score * 100)}%)
+                        </button>
+                      );
+                    })}
                 </div>
-                <p className="text-xs text-emerald-800 mt-1">
-                  Updated balance:{" "}
-                  <span className="font-bold">
-                    {formatINR(lastSaved.updatedBalance)}
-                  </span>
-                  {lastSaved.isNewCustomer ? " • New customer added" : ""}
+              )}
+            {!previewDraft.selectedCustomer &&
+              editNameInput.trim().length >= 2 &&
+              customers.every(
+                (c) =>
+                  c.normalizedName !== editNameInput.trim().toLowerCase()
+              ) && (
+                <p className="text-[11px] font-semibold text-amber-800 mt-1">
+                  Will create new customer &ldquo;{editNameInput.trim()}&rdquo;
                 </p>
+              )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div
+              className={`rounded-xl p-2.5 border ${
+                isAmountUncertain
+                  ? "bg-white border-amber-500 ring-2 ring-amber-200"
+                  : "bg-white border-slate-200"
+              }`}
+            >
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                Amount (₹) {isAmountUncertain ? "(Verify)" : ""}
+              </label>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={editAmountInput}
+                onChange={(e) => setEditAmountInput(e.target.value)}
+                placeholder="₹0"
+                className="w-full text-lg font-extrabold text-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div className="rounded-xl p-2.5 border bg-white border-slate-200">
+              <span className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                Type
+              </span>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPreviewDraft({ ...previewDraft, type: "credit" })
+                  }
+                  className={`py-1.5 rounded-lg text-xs font-bold ${
+                    previewDraft.type === "credit"
+                      ? "bg-rose-600 text-white"
+                      : "bg-slate-100 text-slate-700"
+                  }`}
+                >
+                  Credit
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPreviewDraft({ ...previewDraft, type: "payment" })
+                  }
+                  className={`py-1.5 rounded-lg text-xs font-bold ${
+                    previewDraft.type === "payment"
+                      ? "bg-emerald-600 text-white"
+                      : "bg-slate-100 text-slate-700"
+                  }`}
+                >
+                  Paid
+                </button>
               </div>
             </div>
           </div>
-        )}
+
+          {previewDraft.items && (
+            <p className="text-xs text-slate-700 bg-white rounded-xl px-3 py-2 border border-slate-200">
+              <strong>Items:</strong> {previewDraft.items}
+            </p>
+          )}
+
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => handleConfirmDraft()}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-sm py-3 shadow-xs"
+            >
+              <Check className="w-4 h-4" />
+              <span>Confirm &amp; Save</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewDraft(null)}
+              className="px-4 rounded-xl bg-white border border-slate-300 text-slate-700 font-bold text-sm py-3"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {lastSaved && !isListening && !isProcessing && !previewDraft && !errorBanner && (
+        <div
+          role="status"
+          className="rounded-2xl bg-emerald-50 border border-emerald-300 p-3.5 text-emerald-950"
+        >
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="flex-1 text-left">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-base">
+                  Saved. Ready for next customer.
+                </span>
+                <span
+                  className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                    lastSaved.transaction.type === "credit"
+                      ? "bg-rose-100 text-rose-800"
+                      : "bg-emerald-200 text-emerald-900"
+                  }`}
+                >
+                  {lastSaved.transaction.type === "credit"
+                    ? `+ ${formatINR(lastSaved.transaction.amount)} Credit`
+                    : `- ${formatINR(lastSaved.transaction.amount)} Paid`}
+                </span>
+              </div>
+              <p className="text-xs text-emerald-800 mt-1">
+                {lastSaved.transaction.customerName} • Updated balance:{" "}
+                <span className="font-bold">
+                  {formatINR(lastSaved.updatedBalance)}
+                </span>
+                {lastSaved.isNewCustomer ? " • New customer added" : ""}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {errorBanner && (
         <div
@@ -363,63 +636,6 @@ export function VoiceEntryPanel({
         </div>
       )}
 
-      {pendingIntent && pendingIntent.status === "ambiguous_customer" && (
-        <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
-          <p className="text-sm font-bold text-amber-950">
-            Which customer for {formatINR(pendingIntent.amount ?? 0)} (
-            {pendingIntent.type})?
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {pendingIntent.candidateCustomers?.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={async () => {
-                  await onResolveAmbiguousCustomer(
-                    c,
-                    pendingIntent.amount ?? 0,
-                    pendingIntent.type,
-                    pendingIntent.rawTranscript
-                  );
-                  setPendingIntent(null);
-                }}
-                className="px-3 py-2 rounded-xl bg-white border border-amber-400 font-bold text-sm text-slate-900 hover:bg-amber-100"
-              >
-                {c.name}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {pendingIntent &&
-        (pendingIntent.status === "unclear_name" ||
-          pendingIntent.status === "unclear_amount") && (
-          <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
-            <p className="text-sm font-bold text-amber-950">
-              {pendingIntent.reason}
-            </p>
-            <p className="text-xs text-amber-900">
-              Heard: &ldquo;{pendingIntent.rawTranscript}&rdquo;
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                onOpenManualEntry({
-                  customerName: pendingIntent.customerName,
-                  amount: pendingIntent.amount,
-                  type: pendingIntent.type,
-                  rawTranscript: pendingIntent.rawTranscript,
-                });
-                setPendingIntent(null);
-              }}
-              className="px-3.5 py-2 rounded-xl bg-amber-700 text-white text-xs font-bold hover:bg-amber-800"
-            >
-              Fix &amp; Save Manually
-            </button>
-          </div>
-        )}
-
       {duplicatePrompt && (
         <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
           <p className="text-sm font-bold text-amber-950">
@@ -430,8 +646,8 @@ export function VoiceEntryPanel({
             <button
               type="button"
               onClick={async () => {
-                await onForceSaveDuplicate(duplicatePrompt);
                 setDuplicatePrompt(null);
+                await handleConfirmDraft({ forceDuplicate: true });
               }}
               className="px-3.5 py-2 rounded-xl bg-amber-700 text-white text-xs font-bold"
             >
@@ -459,8 +675,8 @@ export function VoiceEntryPanel({
             <button
               type="button"
               onClick={async () => {
-                await onConfirmOverpayment(overpaymentPrompt);
                 setOverpaymentPrompt(null);
+                await handleConfirmDraft({ allowOverpaymentAdjustment: true });
               }}
               className="px-3.5 py-2 rounded-xl bg-amber-700 text-white text-xs font-bold"
             >
@@ -477,7 +693,7 @@ export function VoiceEntryPanel({
         </div>
       )}
 
-      <div className="pt-3 border-t border-slate-100 flex justify-center">
+      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => onOpenManualEntry()}
@@ -486,7 +702,40 @@ export function VoiceEntryPanel({
           <Keyboard className="w-4 h-4" />
           <span>Manual Entry / Type</span>
         </button>
+
+        {process.env.NODE_ENV !== "production" && (
+          <button
+            type="button"
+            onClick={() => setShowDiagnostics((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>{showDiagnostics ? "Hide Diagnostics" : "Diagnostics"}</span>
+          </button>
+        )}
       </div>
+
+      {process.env.NODE_ENV !== "production" &&
+        showDiagnostics &&
+        lastDiagnostics && (
+          <div className="rounded-xl bg-slate-900 text-slate-100 p-3 text-[11px] font-mono space-y-1 text-left">
+            <p>
+              Sample Rate: {lastDiagnostics.sampleRate} Hz | Raw:{" "}
+              {lastDiagnostics.durationSec}s | Speech:{" "}
+              {lastDiagnostics.trimmedDurationSec}s
+            </p>
+            <p>
+              RMS: {lastDiagnostics.rmsLevel} | Peak:{" "}
+              {lastDiagnostics.peakLevel} | Clipped:{" "}
+              {lastDiagnostics.clippedSamples} (
+              {lastDiagnostics.isClipped ? "CLIPPING" : "OK"})
+            </p>
+            <p>
+              Whisper Time: {lastDiagnostics.inferenceMs} ms | Transcript:{" "}
+              {JSON.stringify(lastDiagnostics.rawTranscript)}
+            </p>
+          </div>
+        )}
     </section>
   );
 }

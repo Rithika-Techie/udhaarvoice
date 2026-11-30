@@ -1,5 +1,6 @@
 // ABOUTME: Runs fully offline in-browser speech recognition using Xenova/whisper-base ONNX.
 // ABOUTME: Handles one-time model caching, verification, 16kHz audio capture, and local inference.
+import { conditionAudioForWhisper } from "@/lib/audioConditioning";
 import { getLanguageConfig } from "@/lib/languages";
 import {
   clearModelInstallRecord,
@@ -7,12 +8,11 @@ import {
   saveModelInstallRecord,
   type ModelInstallRecord,
 } from "@/lib/storage";
-import type { LanguageCode } from "@/types/ledger";
+import type { AudioDiagnostics, LanguageCode } from "@/types/ledger";
 
 export const OFFLINE_MODEL_ID = "Xenova/whisper-base";
 const TRANSFORMERS_CACHE_NAME = "transformers-cache";
 const TARGET_SAMPLE_RATE = 16000;
-const MIN_SPEECH_RMS = 0.004;
 
 const REQUIRED_MODEL_FILES = new Set([
   "config.json",
@@ -67,6 +67,7 @@ type AsrPipeline = (
     language?: string;
     task?: "transcribe" | "translate";
     chunk_length_s?: number;
+    no_repeat_ngram_size?: number;
   }
 ) => Promise<{ text: string } | Array<{ text: string }>>;
 
@@ -386,60 +387,51 @@ async function ensureOfflinePipelineLoaded(): Promise<AsrPipeline> {
   }
 }
 
-function computeRms(samples: Float32Array): number {
-  if (samples.length === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < samples.length; i++) {
-    sumSq += samples[i] * samples[i];
-  }
-  return Math.sqrt(sumSq / samples.length);
-}
-
-async function decodeBlobTo16kMono(blob: Blob): Promise<Float32Array> {
-  const arrayBuffer = await blob.arrayBuffer();
-  const audioCtx = new AudioContext();
-  try {
-    const decoded = await audioCtx.decodeAudioData(arrayBuffer);
-    const targetLength = Math.max(
-      1,
-      Math.ceil(decoded.duration * TARGET_SAMPLE_RATE)
-    );
-    const offlineCtx = new OfflineAudioContext(
-      1,
-      targetLength,
-      TARGET_SAMPLE_RATE
-    );
-    const source = offlineCtx.createBufferSource();
-    source.buffer = decoded;
-    source.connect(offlineCtx.destination);
-    source.start(0);
-    const rendered = await offlineCtx.startRendering();
-    return rendered.getChannelData(0);
-  } finally {
-    await audioCtx.close();
-  }
+export interface TranscriptionWithDiagnostics {
+  transcript: string;
+  diagnostics: AudioDiagnostics;
 }
 
 export async function transcribeAudioSamples(
   samples: Float32Array,
   language: LanguageCode
-): Promise<string> {
-  if (computeRms(samples) < MIN_SPEECH_RMS) {
+): Promise<TranscriptionWithDiagnostics> {
+  const conditioned = conditionAudioForWhisper(samples, TARGET_SAMPLE_RATE);
+  if (conditioned.isTooQuiet) {
     throw new Error("NO_SPEECH_DETECTED");
   }
 
+  const startMs = performance.now();
   const pipe = await ensureOfflinePipelineLoaded();
   const langConfig = getLanguageConfig(language);
-  const output = await pipe(samples, {
+  const output = await pipe(conditioned.samples, {
     language: langConfig.whisperLanguage,
     task: "transcribe",
+    no_repeat_ngram_size: 3,
   });
+  const inferenceMs = Math.round(performance.now() - startMs);
 
-  const text = Array.isArray(output)
-    ? output.map((o) => o.text).join(" ")
-    : output.text;
+  const text = (
+    Array.isArray(output)
+      ? output.map((o) => o.text).join(" ")
+      : output.text
+  ).trim();
 
-  return text.trim();
+  return {
+    transcript: text,
+    diagnostics: {
+      sampleRate: TARGET_SAMPLE_RATE,
+      durationSec: Number(conditioned.durationSec.toFixed(2)),
+      trimmedDurationSec: Number(conditioned.trimmedDurationSec.toFixed(2)),
+      rmsLevel: Number(conditioned.rmsLevel.toFixed(4)),
+      peakLevel: Number(conditioned.peakLevel.toFixed(4)),
+      clippedSamples: conditioned.clippedSamples,
+      isTooQuiet: conditioned.isTooQuiet,
+      isClipped: conditioned.isClipped,
+      inferenceMs,
+      rawTranscript: text,
+    },
+  };
 }
 
 export function mapSpeechError(error: string): {
@@ -494,11 +486,37 @@ export interface OfflineAudioSession {
   abort: () => void;
 }
 
+async function decodeBlobTo16kMono(blob: Blob): Promise<Float32Array> {
+  const arrayBuffer = await blob.arrayBuffer();
+  const audioCtx = new AudioContext();
+  try {
+    const decoded = await audioCtx.decodeAudioData(arrayBuffer);
+    const targetLength = Math.max(
+      1,
+      Math.ceil(decoded.duration * TARGET_SAMPLE_RATE)
+    );
+    const offlineCtx = new OfflineAudioContext(
+      1,
+      targetLength,
+      TARGET_SAMPLE_RATE
+    );
+    const source = offlineCtx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offlineCtx.destination);
+    source.start(0);
+    const rendered = await offlineCtx.startRendering();
+    return rendered.getChannelData(0);
+  } finally {
+    await audioCtx.close();
+  }
+}
+
 export interface AudioCaptureCallbacks {
   language: LanguageCode;
   onStart?: () => void;
+  onAudioLevel?: (level: number) => void;
   onProcessing?: () => void;
-  onFinalTranscript: (text: string) => void;
+  onFinalTranscript: (text: string, diagnostics?: AudioDiagnostics) => void;
   onError: (code: SpeechErrorCode, message: string) => void;
   onEnd?: () => void;
 }
@@ -516,6 +534,8 @@ export function startOfflineAudioCapture(
 
   let mediaRecorder: MediaRecorder | null = null;
   let stream: MediaStream | null = null;
+  let meterCtx: AudioContext | null = null;
+  let meterTimer: ReturnType<typeof setInterval> | null = null;
   let aborted = false;
   let autoStopTimer: ReturnType<typeof setTimeout> | null = null;
   const chunks: BlobPart[] = [];
@@ -525,10 +545,19 @@ export function startOfflineAudioCapture(
       clearTimeout(autoStopTimer);
       autoStopTimer = null;
     }
+    if (meterTimer) {
+      clearInterval(meterTimer);
+      meterTimer = null;
+    }
+    if (meterCtx) {
+      void meterCtx.close().catch(() => {});
+      meterCtx = null;
+    }
     if (stream) {
       stream.getTracks().forEach((track) => track.stop());
       stream = null;
     }
+    callbacks.onAudioLevel?.(0);
   };
 
   (async () => {
@@ -546,12 +575,36 @@ export function startOfflineAudioCapture(
           channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
+          autoGainControl: true,
         },
       });
 
       if (aborted) {
         cleanupStream();
         return;
+      }
+
+      if (callbacks.onAudioLevel) {
+        try {
+          meterCtx = new AudioContext();
+          const source = meterCtx.createMediaStreamSource(stream);
+          const analyser = meterCtx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+          meterTimer = setInterval(() => {
+            analyser.getByteTimeDomainData(dataArray);
+            let sumSq = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+              const norm = (dataArray[i] - 128) / 128;
+              sumSq += norm * norm;
+            }
+            const rms = Math.sqrt(sumSq / dataArray.length);
+            callbacks.onAudioLevel?.(Math.min(1, rms * 4));
+          }, 80);
+        } catch {
+          // Ignore audio level meter errors on restricted devices.
+        }
       }
 
       mediaRecorder = new MediaRecorder(stream);
@@ -574,15 +627,15 @@ export function startOfflineAudioCapture(
             type: mediaRecorder?.mimeType || "audio/webm",
           });
           const samples = await decodeBlobTo16kMono(blob);
-          const transcript = await transcribeAudioSamples(
+          const result = await transcribeAudioSamples(
             samples,
             callbacks.language
           );
-          if (!transcript) {
+          if (!result.transcript) {
             const mapped = mapSpeechError("NO_SPEECH_DETECTED");
             callbacks.onError(mapped.code, mapped.message);
           } else {
-            callbacks.onFinalTranscript(transcript);
+            callbacks.onFinalTranscript(result.transcript, result.diagnostics);
           }
         } catch (err) {
           const key =

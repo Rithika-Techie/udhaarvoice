@@ -1,4 +1,4 @@
-// ABOUTME: Defines core TypeScript types for customers, transactions, and voice parsing.
+// ABOUTME: Defines core TypeScript types for customers, transactions, voice parsing, and diagnostics.
 // ABOUTME: Used across calculation, persistence, speech recognition, and UI modules.
 
 export type LanguageCode = "en-IN" | "hi-IN" | "kn-IN" | "ta-IN" | "te-IN";
@@ -53,13 +53,35 @@ export type ParseStatus =
   | "unclear_amount"
   | "empty";
 
+export interface CustomerCandidate {
+  customer: Customer;
+  score: number;
+}
+
 export interface ParsedTransactionIntent {
   status: ParseStatus;
   customerName: string;
   matchedCustomer?: Customer;
   candidateCustomers?: Customer[];
+  customerCandidates?: CustomerCandidate[];
+  customerConfidence: number;
   amount: number | null;
+  amountConfidence: "high" | "low";
   type: TransactionType;
+  items?: string;
   rawTranscript: string;
   reason?: string;
+}
+
+export interface AudioDiagnostics {
+  sampleRate: number;
+  durationSec: number;
+  trimmedDurationSec: number;
+  rmsLevel: number;
+  peakLevel: number;
+  clippedSamples: number;
+  isTooQuiet: boolean;
+  isClipped: boolean;
+  inferenceMs: number;
+  rawTranscript: string;
 }

@@ -1,7 +1,8 @@
-// ABOUTME: Parses multilingual voice transcripts into structured credit or payment intents.
-// ABOUTME: Supports English, Hindi, Kannada, Tamil, and Telugu with fuzzy customer matching.
+// ABOUTME: Parses multilingual voice transcripts into structured credit, payment, and item intents.
+// ABOUTME: Uses Indian phonetic matching, confidence scoring, and strict amount safety guards.
 import type {
   Customer,
+  CustomerCandidate,
   LanguageCode,
   ParsedTransactionIntent,
   TransactionType,
@@ -52,6 +53,7 @@ const CREDIT_KEYWORDS = [
   "more",
   "took",
   "taken",
+  "bought",
   "baki",
   "baaki",
   "लिखो",
@@ -81,6 +83,9 @@ const FILLER_WORDS = new Set([
   "in",
   "on",
   "at",
+  "and",
+  "total",
+  "amount",
   "please",
   "account",
   "khata",
@@ -151,6 +156,7 @@ const ENGLISH_NUMBER_WORDS: Record<string, number> = {
   ninety: 90,
   hundred: 100,
   thousand: 1000,
+  lakh: 100000,
 };
 
 export function normalizeDigits(input: string): string {
@@ -167,6 +173,33 @@ export function normalizeDigits(input: string): string {
     result += replaced;
   }
   return result;
+}
+
+export function phoneticKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/['’]s\b/g, "")
+    .replace(/[^a-z\p{L}\p{N}]/gu, "")
+    .replace(/aa+/g, "a")
+    .replace(/ee+|ea/g, "i")
+    .replace(/oo+|ou/g, "u")
+    .replace(/que\b/g, "k")
+    .replace(/g(?=[eiy])/g, "j")
+    .replace(/(.)\1+/g, "$1")
+    .replace(/ksh/g, "ks")
+    .replace(/x/g, "ks")
+    .replace(/ph/g, "f")
+    .replace(/bh/g, "b")
+    .replace(/dh/g, "d")
+    .replace(/gh/g, "g")
+    .replace(/kh/g, "k")
+    .replace(/th/g, "t")
+    .replace(/sh/g, "s")
+    .replace(/ch/g, "s")
+    .replace(/w/g, "v")
+    .replace(/z/g, "j")
+    .replace(/[cq]/g, "k")
+    .replace(/(.)\1+/g, "$1");
 }
 
 function extractEnglishWordNumber(
@@ -190,8 +223,8 @@ function extractEnglishWordNumber(
       const val = ENGLISH_NUMBER_WORDS[token];
       if (val === 100) {
         current = (current === 0 ? 1 : current) * 100;
-      } else if (val === 1000) {
-        total += (current === 0 ? 1 : current) * 1000;
+      } else if (val === 1000 || val === 100000) {
+        total += (current === 0 ? 1 : current) * val;
         current = 0;
       } else {
         current += val;
@@ -211,15 +244,45 @@ function extractEnglishWordNumber(
 
 function extractAmount(normalizedText: string): {
   amount: number | null;
+  amountConfidence: "high" | "low";
   textWithoutAmount: string;
 } {
-  const numericMatch = normalizedText.match(/(?:₹\s*)?(\d{1,3}(?:,\d{2,3})+|\d+(?:\.\d{1,2})?)/);
-  if (numericMatch) {
-    const rawNum = numericMatch[1].replace(/,/g, "");
+  const matches = Array.from(
+    normalizedText.matchAll(/(?:₹\s*)?(\d{1,3}(?:,\d{2,3})+|\d+(?:\.\d{1,2})?)/g)
+  );
+
+  if (matches.length > 1) {
+    // Only accept multiple numbers if "total" explicitly precedes the final amount.
+    const totalMatch = normalizedText.match(
+      /\btotal\s+(?:is\s+|of\s+|rupees\s+)?(?:₹\s*)?(\d{1,3}(?:,\d{2,3})+|\d+(?:\.\d{1,2})?)/i
+    );
+    if (totalMatch) {
+      const parsed = Number.parseFloat(totalMatch[1].replace(/,/g, ""));
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return {
+          amount: parsed,
+          amountConfidence: "high",
+          textWithoutAmount: normalizedText.replace(totalMatch[0], " "),
+        };
+      }
+    }
+    return {
+      amount: null,
+      amountConfidence: "low",
+      textWithoutAmount: normalizedText,
+    };
+  }
+
+  if (matches.length === 1) {
+    const rawNum = matches[0][1].replace(/,/g, "");
     const parsed = Number.parseFloat(rawNum);
     if (Number.isFinite(parsed) && parsed > 0) {
-      const textWithoutAmount = normalizedText.replace(numericMatch[0], " ");
-      return { amount: parsed, textWithoutAmount };
+      const textWithoutAmount = normalizedText.replace(matches[0][0], " ");
+      return {
+        amount: parsed,
+        amountConfidence: "high",
+        textWithoutAmount,
+      };
     }
   }
 
@@ -227,10 +290,18 @@ function extractAmount(normalizedText: string): {
   if (wordMatch) {
     const escaped = wordMatch.matchedPhrase.replace(/\s+/g, "\\s+");
     const textWithoutAmount = normalizedText.replace(new RegExp(escaped, "i"), " ");
-    return { amount: wordMatch.amount, textWithoutAmount };
+    return {
+      amount: wordMatch.amount,
+      amountConfidence: "high",
+      textWithoutAmount,
+    };
   }
 
-  return { amount: null, textWithoutAmount: normalizedText };
+  return {
+    amount: null,
+    amountConfidence: "low",
+    textWithoutAmount: normalizedText,
+  };
 }
 
 function detectTransactionType(text: string): TransactionType {
@@ -243,12 +314,44 @@ function detectTransactionType(text: string): TransactionType {
   return "credit";
 }
 
+function extractItemsAndTrimText(text: string): {
+  items?: string;
+  textWithoutItems: string;
+} {
+  // Pattern: "<name> took/bought <items>, total ..."
+  const tookMatch = text.match(
+    /\b(?:took|bought)\s+([^,.\d]+?)(?:,|\btotal\b|\bcredit\b|\bpaid\b|\brupees?\b|$)/i
+  );
+  if (!tookMatch) {
+    return { textWithoutItems: text };
+  }
+
+  const rawItems = tookMatch[1]
+    .replace(/\b(?:rupees?|rs|credit|udhaar|total)\b/gi, "")
+    .trim();
+
+  if (rawItems.length < 2) {
+    return { textWithoutItems: text };
+  }
+
+  return {
+    items: rawItems,
+    textWithoutItems: text.replace(tookMatch[0], " "),
+  };
+}
+
 function extractCustomerName(textWithoutAmount: string): string {
   const cleaned = textWithoutAmount
+    .replace(/['’]s\b/gi, "")
     .replace(/[₹.,।!?|/:;'"()\-]+/g, " ")
     .split(/\s+/)
     .filter(Boolean)
     .filter((word) => !FILLER_WORDS.has(word.toLowerCase()));
+
+  // Strip stray trailing single-letter Whisper noise tokens (e.g. "Ramesh E")
+  while (cleaned.length > 1 && /^[a-z]$/i.test(cleaned[cleaned.length - 1])) {
+    cleaned.pop();
+  }
 
   if (cleaned.length === 0) {
     return "";
@@ -287,12 +390,49 @@ function levenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
-function matchCustomer(
+function scoreSingleToken(query: string, target: string): number {
+  if (query === target) return 1.0;
+
+  const qPhonetic = phoneticKey(query);
+  const tPhonetic = phoneticKey(target);
+  if (qPhonetic && qPhonetic === tPhonetic) return 0.94;
+
+  const maxLen = Math.max(query.length, target.length);
+  const editRatio = 1 - levenshtein(query, target) / maxLen;
+  const phoneticRatio =
+    qPhonetic && tPhonetic
+      ? 1 -
+        levenshtein(qPhonetic, tPhonetic) /
+          Math.max(qPhonetic.length, tPhonetic.length)
+      : 0;
+
+  let prefixBonus = 0;
+  if (target.startsWith(query) || query.startsWith(target)) {
+    const minLen = Math.min(query.length, target.length);
+    if (minLen >= 3) {
+      prefixBonus = 0.12;
+    }
+  }
+
+  return Math.min(0.92, Math.max(editRatio, phoneticRatio) + prefixBonus);
+}
+
+function scoreCustomerMatch(query: string, target: string): number {
+  const fullScore = scoreSingleToken(query, target);
+  const targetTokens = target.split(/\s+/).filter(Boolean);
+  if (!query.includes(" ") && targetTokens.length > 1) {
+    const firstTokenScore = scoreSingleToken(query, targetTokens[0]) * 0.88;
+    return Math.max(fullScore, firstTokenScore);
+  }
+  return fullScore;
+}
+
+function matchCustomersWithConfidence(
   extractedName: string,
   customers: Customer[]
 ): {
   exact?: Customer;
-  candidates: Customer[];
+  candidates: CustomerCandidate[];
 } {
   const query = extractedName.trim().toLowerCase();
   if (!query) {
@@ -301,22 +441,21 @@ function matchCustomer(
 
   const exact = customers.find((c) => c.normalizedName === query);
   if (exact) {
-    return { exact, candidates: [exact] };
+    return {
+      exact,
+      candidates: [{ customer: exact, score: 1.0 }],
+    };
   }
 
-  const candidates = customers.filter((c) => {
-    const target = c.normalizedName;
-    if (target.startsWith(query) || query.startsWith(target)) {
-      return true;
-    }
-    if (target.includes(query)) {
-      return true;
-    }
-    const maxDist = Math.max(1, Math.floor(Math.min(query.length, target.length) / 3));
-    return levenshtein(query, target) <= maxDist;
-  });
+  const scored = customers
+    .map((customer) => ({
+      customer,
+      score: scoreCustomerMatch(query, customer.normalizedName),
+    }))
+    .filter((item) => item.score >= 0.72)
+    .sort((a, b) => b.score - a.score);
 
-  return { candidates };
+  return { candidates: scored };
 }
 
 export function parseVoiceTranscript(
@@ -329,7 +468,9 @@ export function parseVoiceTranscript(
     return {
       status: "empty",
       customerName: "",
+      customerConfidence: 0,
       amount: null,
+      amountConfidence: "low",
       type: "credit",
       rawTranscript,
       reason: "No speech detected. Tap to try again.",
@@ -338,17 +479,23 @@ export function parseVoiceTranscript(
 
   const normalized = normalizeDigits(trimmed);
   const type = detectTransactionType(normalized);
-  const { amount, textWithoutAmount } = extractAmount(normalized);
+  const { items, textWithoutItems } = extractItemsAndTrimText(normalized);
+  const { amount, amountConfidence, textWithoutAmount } =
+    extractAmount(textWithoutItems);
 
-  if (amount === null) {
-    const fallbackName = extractCustomerName(normalized);
+  if (amount === null || amountConfidence === "low") {
+    const fallbackName = extractCustomerName(textWithoutItems);
     return {
       status: "unclear_amount",
       customerName: fallbackName,
+      customerConfidence: fallbackName ? 0.5 : 0,
       amount: null,
+      amountConfidence: "low",
       type,
+      items,
       rawTranscript,
-      reason: "Could not understand the amount. Please try again or enter manually.",
+      reason:
+        "Could not verify the exact rupee amount. Please try again or enter manually.",
     };
   }
 
@@ -357,43 +504,80 @@ export function parseVoiceTranscript(
     return {
       status: "unclear_name",
       customerName: "",
+      customerConfidence: 0,
       amount,
+      amountConfidence,
       type,
+      items,
       rawTranscript,
-      reason: "Could not hear the customer name clearly. Please select or type the name.",
+      reason:
+        "Could not hear the customer name clearly. Please select or type the name.",
     };
   }
 
-  const { exact, candidates } = matchCustomer(customerName, customers);
+  const { exact, candidates } = matchCustomersWithConfidence(
+    customerName,
+    customers
+  );
+
   if (exact) {
     return {
       status: "clear",
       customerName: exact.name,
       matchedCustomer: exact,
+      customerCandidates: candidates,
+      customerConfidence: 1.0,
       amount,
+      amountConfidence,
       type,
+      items,
       rawTranscript,
     };
   }
 
-  if (candidates.length === 1) {
+  if (candidates.length === 1 && candidates[0].score >= 0.78) {
     return {
       status: "clear",
-      customerName: candidates[0].name,
-      matchedCustomer: candidates[0],
+      customerName: candidates[0].customer.name,
+      matchedCustomer: candidates[0].customer,
+      customerCandidates: candidates,
+      customerConfidence: candidates[0].score,
       amount,
+      amountConfidence,
       type,
+      items,
       rawTranscript,
     };
   }
 
   if (candidates.length > 1) {
+    const top = candidates[0];
+    const second = candidates[1];
+    if (top.score >= 0.9 && top.score - second.score >= 0.12) {
+      return {
+        status: "clear",
+        customerName: top.customer.name,
+        matchedCustomer: top.customer,
+        customerCandidates: candidates,
+        customerConfidence: top.score,
+        amount,
+        amountConfidence,
+        type,
+        items,
+        rawTranscript,
+      };
+    }
+
     return {
       status: "ambiguous_customer",
       customerName,
-      candidateCustomers: candidates,
+      candidateCustomers: candidates.map((c) => c.customer),
+      customerCandidates: candidates,
+      customerConfidence: top.score,
       amount,
+      amountConfidence,
       type,
+      items,
       rawTranscript,
       reason: `Multiple customers match "${customerName}". Tap the right customer.`,
     };
@@ -402,8 +586,11 @@ export function parseVoiceTranscript(
   return {
     status: "clear",
     customerName,
+    customerConfidence: 0.75,
     amount,
+    amountConfidence,
     type,
+    items,
     rawTranscript,
   };
 }

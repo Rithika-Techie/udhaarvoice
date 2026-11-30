@@ -215,53 +215,68 @@ export function NotebookApp() {
     };
   }
 
-  async function handleVoiceTranscript(transcript: string) {
+  function handleParseTranscript(transcript: string) {
     const intent = parseVoiceTranscript(transcript, language, customers);
-
-    if (intent.status === "empty") {
+    if (intent.status !== "clear") {
       playWarningTone(soundEnabled);
-      return { errorMessage: intent.reason ?? "No speech detected. Tap to try again." };
     }
+    return intent;
+  }
 
-    if (intent.status !== "clear" || intent.amount === null) {
-      playWarningTone(soundEnabled);
-      return { intent };
-    }
+  async function handleConfirmVoiceDraft(draft: {
+    selectedCustomer: Customer | null;
+    customerName: string;
+    amount: number;
+    type: TransactionType;
+    items?: string;
+    rawTranscript: string;
+    forceDuplicate?: boolean;
+    allowOverpaymentAdjustment?: boolean;
+  }) {
+    const matched =
+      draft.selectedCustomer ??
+      customers.find(
+        (c) => c.normalizedName === draft.customerName.trim().toLowerCase()
+      ) ??
+      null;
 
-    const matched = intent.matchedCustomer;
     if (
       matched &&
+      !draft.forceDuplicate &&
       isPotentialDuplicate(transactions, {
         customerId: matched.id,
-        type: intent.type,
-        amount: intent.amount,
+        type: draft.type,
+        amount: draft.amount,
       })
     ) {
       playWarningTone(soundEnabled);
       return {
         duplicateCandidate: {
           customerName: matched.name,
-          amount: intent.amount,
-          type: intent.type,
-          rawTranscript: intent.rawTranscript,
+          amount: draft.amount,
+          type: draft.type,
+          rawTranscript: draft.rawTranscript,
         },
       };
     }
 
-    if (intent.type === "payment") {
-      const existingSummary = matched
-        ? summariesByCustomerId.get(matched.id)
-        : undefined;
-      const currentBalance = existingSummary?.outstandingBalance ?? 0;
-      const check = validatePaymentAmount(currentBalance, intent.amount, false);
+    if (draft.type === "payment") {
+      const currentBalance = matched
+        ? summariesByCustomerId.get(matched.id)?.outstandingBalance ?? 0
+        : 0;
+      const check = validatePaymentAmount(
+        currentBalance,
+        draft.amount,
+        Boolean(draft.allowOverpaymentAdjustment)
+      );
       if (!check.valid) {
         playWarningTone(soundEnabled);
         return {
           overpaymentCandidate: {
-            customerName: matched ? matched.name : intent.customerName,
-            amount: intent.amount,
+            customerName: matched ? matched.name : draft.customerName,
+            amount: draft.amount,
             currentBalance,
-            rawTranscript: intent.rawTranscript,
+            rawTranscript: draft.rawTranscript,
           },
         };
       }
@@ -269,18 +284,23 @@ export function NotebookApp() {
 
     const { customer, isNew } = matched
       ? { customer: matched, isNew: false }
-      : await ensureCustomer(intent.customerName);
+      : await ensureCustomer(draft.customerName);
 
-    const autoSaved = await commitTransaction({
+    const saved = await commitTransaction({
       customer,
       isNewCustomer: isNew,
-      type: intent.type,
-      amount: intent.amount,
+      type: draft.type,
+      amount: draft.amount,
       source: "voice",
-      rawTranscript: intent.rawTranscript,
+      note: draft.items
+        ? draft.items
+        : draft.allowOverpaymentAdjustment
+          ? "Advance payment adjustment"
+          : undefined,
+      rawTranscript: draft.rawTranscript,
     });
 
-    return { autoSaved };
+    return { saved };
   }
 
   async function handleManualSubmit(payload: {
@@ -450,49 +470,8 @@ export function NotebookApp() {
             <VoiceEntryPanel
               language={language}
               customers={customers}
-              onTranscriptCaptured={handleVoiceTranscript}
-              onResolveAmbiguousCustomer={async (
-                customer,
-                amount,
-                type,
-                rawTranscript
-              ) => {
-                await commitTransaction({
-                  customer,
-                  isNewCustomer: false,
-                  type,
-                  amount,
-                  source: "voice",
-                  rawTranscript,
-                });
-              }}
-              onForceSaveDuplicate={async (candidate) => {
-                const { customer, isNew } = await ensureCustomer(
-                  candidate.customerName
-                );
-                await commitTransaction({
-                  customer,
-                  isNewCustomer: isNew,
-                  type: candidate.type,
-                  amount: candidate.amount,
-                  source: "voice",
-                  rawTranscript: candidate.rawTranscript,
-                });
-              }}
-              onConfirmOverpayment={async (candidate) => {
-                const { customer, isNew } = await ensureCustomer(
-                  candidate.customerName
-                );
-                await commitTransaction({
-                  customer,
-                  isNewCustomer: isNew,
-                  type: "payment",
-                  amount: candidate.amount,
-                  source: "voice",
-                  note: "Advance payment adjustment",
-                  rawTranscript: candidate.rawTranscript,
-                });
-              }}
+              onParseTranscript={handleParseTranscript}
+              onConfirmVoiceDraft={handleConfirmVoiceDraft}
               onOpenManualEntry={(prefill) =>
                 setManualModalState({
                   isOpen: true,
