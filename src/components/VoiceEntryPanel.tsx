@@ -202,7 +202,7 @@ export function VoiceEntryPanel({
           samples,
           language,
           customers,
-          mode: "codemix",
+          mode: "transcribe",
         }),
       onStart: () => {
         setIsListening(true);

@@ -247,7 +247,7 @@ export function computeWordOverlapRate(
   const norm = (s: string) =>
     s
       .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
       .split(/\s+/)
       .filter(Boolean);
 

@@ -322,4 +322,73 @@ describe("parseVoiceTranscript", () => {
     expect(wordAnd2.matchedCustomer?.name).toBe("Lakshmi");
     expect(wordAnd2.amount).toBe(250);
   });
+
+  it("excludes Latinized Indian currency and action words from extracted customer names", () => {
+    const db = [
+      makeCustomer("c1", "Ramesh"),
+      makeCustomer("c2", "Suresh"),
+      makeCustomer("c3", "Karthik"),
+      makeCustomer("c4", "Deepak"),
+    ];
+
+    const hiTranslit = parseVoiceTranscript(
+      "Suresh ne 200 rupaye diye",
+      "hi-IN",
+      db
+    );
+    expect(hiTranslit.matchedCustomer?.name).toBe("Suresh");
+    expect(hiTranslit.amount).toBe(200);
+    expect(hiTranslit.type).toBe("payment");
+
+    const taTranslit = parseVoiceTranscript(
+      "Karthik 500 roopai koduthar",
+      "ta-IN",
+      db
+    );
+    expect(taTranslit.matchedCustomer?.name).toBe("Karthik");
+    expect(taTranslit.amount).toBe(500);
+    expect(taTranslit.type).toBe("payment");
+
+    const knTranslit = parseVoiceTranscript(
+      "Deepak 300 roopayi kottaru",
+      "kn-IN",
+      db
+    );
+    expect(knTranslit.matchedCustomer?.name).toBe("Deepak");
+    expect(knTranslit.amount).toBe(300);
+    expect(knTranslit.type).toBe("payment");
+  });
+
+  it("extracts Hindi/Indic spoken number words without leaking them into customer names", () => {
+    const db = [makeCustomer("c1", "Ramesh"), makeCustomer("c2", "Meena")];
+
+    const hiWords = parseVoiceTranscript(
+      "Ramesh paanch sau rupaye",
+      "hi-IN",
+      db
+    );
+    expect(hiWords.matchedCustomer?.name).toBe("Ramesh");
+    expect(hiWords.amount).toBe(500);
+
+    const hiNativeWords = parseVoiceTranscript(
+      "मीना दो सौ रुपये",
+      "hi-IN",
+      db
+    );
+    expect(hiNativeWords.candidateCustomers?.[0]?.name).toBe("Meena");
+    expect(hiNativeWords.amount).toBe(200);
+  });
+
+  it("does not drop legitimate names that contain short substrings", () => {
+    const db = [
+      makeCustomer("c1", "Arjun"),
+      makeCustomer("c2", "Anitha"),
+      makeCustomer("c3", "Venkatesh"),
+    ];
+
+    const res = parseVoiceTranscript("Venkatesh 1,500 rupees credit", "en-IN", db);
+    expect(res.matchedCustomer?.name).toBe("Venkatesh");
+    expect(res.amount).toBe(1500);
+    expect(res.type).toBe("credit");
+  });
 });
