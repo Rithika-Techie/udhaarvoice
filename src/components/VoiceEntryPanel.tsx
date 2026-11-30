@@ -120,6 +120,8 @@ export function VoiceEntryPanel({
   );
   const [editAmountInput, setEditAmountInput] = useState("");
   const [editNameInput, setEditNameInput] = useState("");
+  const [typeConfirmed, setTypeConfirmed] = useState(true);
+  const [confirmNewCustomer, setConfirmNewCustomer] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [lastDiagnostics, setLastDiagnostics] =
     useState<AudioDiagnostics | null>(null);
@@ -213,6 +215,8 @@ export function VoiceEntryPanel({
           intent.amount !== null ? String(intent.amount) : ""
         );
         setEditNameInput(intent.customerName);
+        setTypeConfirmed(intent.typeConfidence === "high");
+        setConfirmNewCustomer(false);
         setPreviewDraft({
           intent,
           selectedCustomer: intent.matchedCustomer ?? null,
@@ -256,6 +260,24 @@ export function VoiceEntryPanel({
     if (finalName.length < 2) {
       setErrorBanner({
         message: "Select an existing customer or enter a valid name.",
+      });
+      return;
+    }
+
+    const isCreatingNewCustomer =
+      !previewDraft.selectedCustomer &&
+      customers.every((c) => c.normalizedName !== finalName.toLowerCase());
+
+    if (isCreatingNewCustomer && !confirmNewCustomer) {
+      setErrorBanner({
+        message: `Confirm creating new customer "${finalName}" before saving.`,
+      });
+      return;
+    }
+
+    if (!typeConfirmed) {
+      setErrorBanner({
+        message: "Transaction type was not heard clearly. Tap Credit or Paid to confirm.",
       });
       return;
     }
@@ -409,14 +431,14 @@ export function VoiceEntryPanel({
           role="region"
           aria-label="Transaction confirmation preview"
           className={`rounded-2xl border-2 p-4 text-left space-y-3 ${
-            isNameUncertain || isAmountUncertain
+            isNameUncertain || isAmountUncertain || !typeConfirmed
               ? "bg-amber-50 border-amber-400"
               : "bg-teal-50/70 border-teal-400"
           }`}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
-              {isNameUncertain || isAmountUncertain
+              {isNameUncertain || isAmountUncertain || !typeConfirmed
                 ? "Check Highlighted Field Before Saving"
                 : "Confirm Entry"}
             </span>
@@ -491,9 +513,17 @@ export function VoiceEntryPanel({
                 (c) =>
                   c.normalizedName !== editNameInput.trim().toLowerCase()
               ) && (
-                <p className="text-[11px] font-semibold text-amber-800 mt-1">
-                  Will create new customer &ldquo;{editNameInput.trim()}&rdquo;
-                </p>
+                <label className="flex items-center gap-2 text-xs font-semibold text-amber-900 mt-2 pt-2 border-t border-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmNewCustomer}
+                    onChange={(e) => setConfirmNewCustomer(e.target.checked)}
+                    className="w-4 h-4 rounded border-amber-400"
+                  />
+                  <span>
+                    Confirm new customer &ldquo;{editNameInput.trim()}&rdquo;
+                  </span>
+                </label>
               )}
           </div>
 
@@ -518,18 +548,25 @@ export function VoiceEntryPanel({
               />
             </div>
 
-            <div className="rounded-xl p-2.5 border bg-white border-slate-200">
+            <div
+              className={`rounded-xl p-2.5 border ${
+                !typeConfirmed
+                  ? "bg-white border-amber-500 ring-2 ring-amber-200"
+                  : "bg-white border-slate-200"
+              }`}
+            >
               <span className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
-                Type
+                Type {!typeConfirmed ? "(Select)" : ""}
               </span>
               <div className="grid grid-cols-2 gap-1">
                 <button
                   type="button"
-                  onClick={() =>
-                    setPreviewDraft({ ...previewDraft, type: "credit" })
-                  }
+                  onClick={() => {
+                    setPreviewDraft({ ...previewDraft, type: "credit" });
+                    setTypeConfirmed(true);
+                  }}
                   className={`py-1.5 rounded-lg text-xs font-bold ${
-                    previewDraft.type === "credit"
+                    typeConfirmed && previewDraft.type === "credit"
                       ? "bg-rose-600 text-white"
                       : "bg-slate-100 text-slate-700"
                   }`}
@@ -538,11 +575,12 @@ export function VoiceEntryPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    setPreviewDraft({ ...previewDraft, type: "payment" })
-                  }
+                  onClick={() => {
+                    setPreviewDraft({ ...previewDraft, type: "payment" });
+                    setTypeConfirmed(true);
+                  }}
                   className={`py-1.5 rounded-lg text-xs font-bold ${
-                    previewDraft.type === "payment"
+                    typeConfirmed && previewDraft.type === "payment"
                       ? "bg-emerald-600 text-white"
                       : "bg-slate-100 text-slate-700"
                   }`}

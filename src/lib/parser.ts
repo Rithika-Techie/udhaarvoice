@@ -304,14 +304,22 @@ function extractAmount(normalizedText: string): {
   };
 }
 
-function detectTransactionType(text: string): TransactionType {
+function detectTransactionType(text: string): {
+  type: TransactionType;
+  typeConfidence: "high" | "low";
+} {
   const lower = text.toLowerCase();
   for (const kw of PAYMENT_KEYWORDS) {
     if (lower.includes(kw.toLowerCase())) {
-      return "payment";
+      return { type: "payment", typeConfidence: "high" };
     }
   }
-  return "credit";
+  for (const kw of CREDIT_KEYWORDS) {
+    if (lower.includes(kw.toLowerCase())) {
+      return { type: "credit", typeConfidence: "high" };
+    }
+  }
+  return { type: "credit", typeConfidence: "low" };
 }
 
 function extractItemsAndTrimText(text: string): {
@@ -472,13 +480,14 @@ export function parseVoiceTranscript(
       amount: null,
       amountConfidence: "low",
       type: "credit",
+      typeConfidence: "low",
       rawTranscript,
       reason: "No speech detected. Tap to try again.",
     };
   }
 
   const normalized = normalizeDigits(trimmed);
-  const type = detectTransactionType(normalized);
+  const { type, typeConfidence } = detectTransactionType(normalized);
   const { items, textWithoutItems } = extractItemsAndTrimText(normalized);
   const { amount, amountConfidence, textWithoutAmount } =
     extractAmount(textWithoutItems);
@@ -492,6 +501,7 @@ export function parseVoiceTranscript(
       amount: null,
       amountConfidence: "low",
       type,
+      typeConfidence,
       items,
       rawTranscript,
       reason:
@@ -508,6 +518,7 @@ export function parseVoiceTranscript(
       amount,
       amountConfidence,
       type,
+      typeConfidence,
       items,
       rawTranscript,
       reason:
@@ -530,6 +541,7 @@ export function parseVoiceTranscript(
       amount,
       amountConfidence,
       type,
+      typeConfidence,
       items,
       rawTranscript,
     };
@@ -545,6 +557,7 @@ export function parseVoiceTranscript(
       amount,
       amountConfidence,
       type,
+      typeConfidence,
       items,
       rawTranscript,
       reason:
@@ -561,6 +574,7 @@ export function parseVoiceTranscript(
     amount,
     amountConfidence,
     type,
+    typeConfidence,
     items,
     rawTranscript,
   };

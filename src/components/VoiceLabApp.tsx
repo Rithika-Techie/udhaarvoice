@@ -24,10 +24,12 @@ import {
   type OfflineModelStatus,
 } from "@/lib/speech";
 import {
+  buildDefaultExpectedPhrase,
   buildIndianTestCustomers,
   computeVoiceEvalReport,
   evaluateRealRecording,
   INDIAN_TEST_CUSTOMER_NAMES,
+  PRESET_EVAL_CASES,
   TEST_AMOUNTS,
   type MicDistance,
   type NoiseCondition,
@@ -59,9 +61,19 @@ export function VoiceLabApp() {
   const [expectedCustomer, setExpectedCustomer] = useState("Ramesh");
   const [expectedAmountInput, setExpectedAmountInput] = useState("500");
   const [expectedType, setExpectedType] = useState<TransactionType>("credit");
-  const [expectedPhrase, setExpectedPhrase] = useState("Ramesh 500 rupees");
+  const [useCustomPhrase, setUseCustomPhrase] = useState(false);
+  const [customPhrase, setCustomPhrase] = useState("Ramesh 500 rupees credit");
   const [noiseCondition, setNoiseCondition] = useState<NoiseCondition>("quiet");
   const [micDistance, setMicDistance] = useState<MicDistance>("15cm");
+
+  const activeExpectedPhrase = useCustomPhrase
+    ? customPhrase
+    : buildDefaultExpectedPhrase(
+        language,
+        expectedCustomer,
+        expectedAmountInput,
+        expectedType
+      );
 
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -134,7 +146,7 @@ export function VoiceLabApp() {
           language,
           noiseCondition,
           micDistance,
-          expectedPhrase,
+          expectedPhrase: activeExpectedPhrase,
           expectedCustomer: expectedCustomer.trim(),
           expectedAmount,
           expectedType,
@@ -212,9 +224,37 @@ export function VoiceLabApp() {
         />
 
         <section className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-          <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
-            1. Configure Test Case
-          </h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h2 className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
+              1. Configure Test Case
+            </h2>
+            <select
+              aria-label="Load preset test case"
+              defaultValue=""
+              onChange={(e) => {
+                const preset = PRESET_EVAL_CASES.find(
+                  (p) => p.id === e.target.value
+                );
+                if (!preset) return;
+                setLanguage(preset.language);
+                setExpectedCustomer(preset.customer);
+                setExpectedAmountInput(String(preset.amount));
+                setExpectedType(preset.type);
+                setUseCustomPhrase(false);
+                setCustomPhrase(preset.phrase);
+              }}
+              className="rounded-xl border border-teal-300 bg-teal-50 px-3 py-1.5 text-xs font-bold text-teal-900"
+            >
+              <option value="" disabled>
+                Load Preset (Credit / Payment, 5 Languages)...
+              </option>
+              {PRESET_EVAL_CASES.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
@@ -349,15 +389,37 @@ export function VoiceLabApp() {
             ))}
           </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
-              Expected Spoken Phrase (for word accuracy check)
-            </label>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-bold text-slate-700">
+                Expected Spoken Phrase (auto-synced unless Custom)
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useCustomPhrase}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    if (checked) {
+                      setCustomPhrase(activeExpectedPhrase);
+                    }
+                    setUseCustomPhrase(checked);
+                  }}
+                  className="rounded border-slate-300"
+                />
+                <span>Custom phrase</span>
+              </label>
+            </div>
             <input
               type="text"
-              value={expectedPhrase}
-              onChange={(e) => setExpectedPhrase(e.target.value)}
-              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              value={activeExpectedPhrase}
+              readOnly={!useCustomPhrase}
+              onChange={(e) => setCustomPhrase(e.target.value)}
+              className={`w-full rounded-xl border px-3 py-2 text-sm ${
+                useCustomPhrase
+                  ? "border-slate-300 bg-white text-slate-900"
+                  : "border-slate-200 bg-slate-50 text-slate-700"
+              }`}
             />
           </div>
 

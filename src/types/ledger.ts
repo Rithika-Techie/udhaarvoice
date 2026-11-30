@@ -68,6 +68,7 @@ export interface ParsedTransactionIntent {
   amount: number | null;
   amountConfidence: "high" | "low";
   type: TransactionType;
+  typeConfidence: "high" | "low";
   items?: string;
   rawTranscript: string;
   reason?: string;

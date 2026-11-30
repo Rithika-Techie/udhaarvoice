@@ -1,5 +1,5 @@
-// ABOUTME: Provides the 32-name Indian customer dataset and real-audio evaluation metrics.
-// ABOUTME: Computes separate accuracy scores by field, language, and shop noise condition.
+// ABOUTME: Provides the 32-name Indian customer dataset, presets, and real-audio eval metrics.
+// ABOUTME: Computes order-aware word accuracy and separate field/language/noise scores.
 import { parseVoiceTranscript } from "@/lib/parser";
 import type {
   AudioDiagnostics,
@@ -50,6 +50,142 @@ export const INDIAN_TEST_CUSTOMER_NAMES: string[] = [
 export const TEST_AMOUNTS: number[] = [
   50, 100, 200, 500, 1000, 1500, 2000, 5000, 10000,
 ];
+
+export interface PresetEvalCase {
+  id: string;
+  label: string;
+  language: LanguageCode;
+  customer: string;
+  amount: number;
+  type: TransactionType;
+  phrase: string;
+}
+
+export const PRESET_EVAL_CASES: PresetEvalCase[] = [
+  {
+    id: "en-credit",
+    label: "English — Credit (Ramesh ₹500)",
+    language: "en-IN",
+    customer: "Ramesh",
+    amount: 500,
+    type: "credit",
+    phrase: "Ramesh 500 rupees credit",
+  },
+  {
+    id: "en-payment",
+    label: "English — Payment (Anitha ₹200)",
+    language: "en-IN",
+    customer: "Anitha",
+    amount: 200,
+    type: "payment",
+    phrase: "Anitha paid 200 rupees",
+  },
+  {
+    id: "hi-credit",
+    label: "Hindi — Credit (Kavitha ₹1,000)",
+    language: "hi-IN",
+    customer: "Kavitha",
+    amount: 1000,
+    type: "credit",
+    phrase: "कविता 1000 रुपये उधार",
+  },
+  {
+    id: "hi-payment",
+    label: "Hindi — Payment (Suresh ₹200)",
+    language: "hi-IN",
+    customer: "Suresh",
+    amount: 200,
+    type: "payment",
+    phrase: "सुरेश ने 200 रुपये दिए",
+  },
+  {
+    id: "kn-credit",
+    label: "Kannada — Credit (Lakshmi ₹1,000)",
+    language: "kn-IN",
+    customer: "Lakshmi",
+    amount: 1000,
+    type: "credit",
+    phrase: "ಲಕ್ಷ್ಮಿ 1000 ರೂಪಾಯಿ",
+  },
+  {
+    id: "kn-payment",
+    label: "Kannada — Payment (Ramesha ₹200)",
+    language: "kn-IN",
+    customer: "Ramesha",
+    amount: 200,
+    type: "payment",
+    phrase: "ರಮೇಶ 200 ರೂಪಾಯಿ ಕೊಟ್ಟರು",
+  },
+  {
+    id: "ta-credit",
+    label: "Tamil — Credit (Meena ₹1,000)",
+    language: "ta-IN",
+    customer: "Meena",
+    amount: 1000,
+    type: "credit",
+    phrase: "மீனா 1000 ரூபாய்",
+  },
+  {
+    id: "ta-payment",
+    label: "Tamil — Payment (Karthik ₹200)",
+    language: "ta-IN",
+    customer: "Karthik",
+    amount: 200,
+    type: "payment",
+    phrase: "கார்த்திக் 200 ரூபாய் கொடுத்தார்",
+  },
+  {
+    id: "te-credit",
+    label: "Telugu — Credit (Mahesh ₹1,000)",
+    language: "te-IN",
+    customer: "Mahesh",
+    amount: 1000,
+    type: "credit",
+    phrase: "మహేష్ 1000 రూపాయలు",
+  },
+  {
+    id: "te-payment",
+    label: "Telugu — Payment (Lakshmi ₹200)",
+    language: "te-IN",
+    customer: "Lakshmi",
+    amount: 200,
+    type: "payment",
+    phrase: "లక్ష్మి 200 రూపాయలు ఇచ్చారు",
+  },
+];
+
+export function buildDefaultExpectedPhrase(
+  language: LanguageCode,
+  customer: string,
+  amount: string | number,
+  type: TransactionType
+): string {
+  const name = customer.trim() || "Ramesh";
+  const amt = String(amount).trim() || "500";
+  switch (language) {
+    case "hi-IN":
+      return type === "payment"
+        ? `${name} ने ${amt} रुपये दिए`
+        : `${name} ${amt} रुपये उधार`;
+    case "kn-IN":
+      return type === "payment"
+        ? `${name} ${amt} ರೂಪಾಯಿ ಕೊಟ್ಟರು`
+        : `${name} ${amt} ರೂಪಾಯಿ`;
+    case "ta-IN":
+      return type === "payment"
+        ? `${name} ${amt} ரூபாய் கொடுத்தார்`
+        : `${name} ${amt} ரூபாய்`;
+    case "te-IN":
+      return type === "payment"
+        ? `${name} ${amt} రూపాయలు ఇచ్చారు`
+        : `${name} ${amt} రూపాయలు`;
+    case "en-IN":
+    default:
+      return type === "payment"
+        ? `${name} paid ${amt} rupees`
+        : `${name} ${amt} rupees credit`;
+  }
+}
 
 export function buildIndianTestCustomers(): Customer[] {
   const now = "2026-11-30T08:00:00.000Z";
@@ -102,13 +238,31 @@ export function computeWordOverlapRate(
   const exp = norm(expectedPhrase);
   const act = norm(actualTranscript);
   if (exp.length === 0) return 0;
+  if (act.length === 0) return 0;
 
-  const actSet = new Set(act);
-  let hits = 0;
-  for (const w of exp) {
-    if (actSet.has(w)) hits += 1;
+  // Order-aware, duplicate-aware token Levenshtein accuracy (1 - WER)
+  const m = exp.length;
+  const n = act.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    Array<number>(n + 1).fill(0)
+  );
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = exp[i - 1] === act[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+    }
   }
-  return Math.round((hits / exp.length) * 100);
+
+  const editDist = dp[m][n];
+  const denom = Math.max(m, n);
+  return Math.max(0, Math.round((1 - editDist / denom) * 100));
 }
 
 export function evaluateRealRecording(params: {

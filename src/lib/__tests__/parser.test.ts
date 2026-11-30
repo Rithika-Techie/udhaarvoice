@@ -239,5 +239,32 @@ describe("parseVoiceTranscript", () => {
   it("returns empty when transcript is blank", () => {
     const res = parseVoiceTranscript("   ", "en-IN", customers);
     expect(res.status).toBe("empty");
+    expect(res.typeConfidence).toBe("low");
+  });
+
+  it("distinguishes explicit credit/payment keywords from ambiguous type", () => {
+    const explicitCredit = parseVoiceTranscript(
+      "Ramesh 500 rupees credit",
+      "en-IN",
+      customers
+    );
+    expect(explicitCredit.type).toBe("credit");
+    expect(explicitCredit.typeConfidence).toBe("high");
+
+    const explicitPayment = parseVoiceTranscript(
+      "Ramesh paid 200",
+      "en-IN",
+      customers
+    );
+    expect(explicitPayment.type).toBe("payment");
+    expect(explicitPayment.typeConfidence).toBe("high");
+
+    const ambiguousType = parseVoiceTranscript(
+      "Ramesh 500 rupees",
+      "en-IN",
+      customers
+    );
+    expect(ambiguousType.type).toBe("credit");
+    expect(ambiguousType.typeConfidence).toBe("low");
   });
 });
