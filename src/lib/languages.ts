@@ -4,6 +4,7 @@ import type { LanguageCode } from "@/types/ledger";
 
 export interface LanguageConfig {
   code: LanguageCode;
+  whisperLanguage: string;
   label: string;
   nativeLabel: string;
   shortLabel: string;
@@ -14,6 +15,7 @@ export interface LanguageConfig {
 export const SUPPORTED_LANGUAGES: LanguageConfig[] = [
   {
     code: "en-IN",
+    whisperLanguage: "english",
     label: "English (India)",
     nativeLabel: "English",
     shortLabel: "EN",
@@ -22,6 +24,7 @@ export const SUPPORTED_LANGUAGES: LanguageConfig[] = [
   },
   {
     code: "hi-IN",
+    whisperLanguage: "hindi",
     label: "Hindi",
     nativeLabel: "हिन्दी",
     shortLabel: "हि",
@@ -30,6 +33,7 @@ export const SUPPORTED_LANGUAGES: LanguageConfig[] = [
   },
   {
     code: "kn-IN",
+    whisperLanguage: "kannada",
     label: "Kannada",
     nativeLabel: "ಕನ್ನಡ",
     shortLabel: "ಕ",
@@ -38,6 +42,7 @@ export const SUPPORTED_LANGUAGES: LanguageConfig[] = [
   },
   {
     code: "ta-IN",
+    whisperLanguage: "tamil",
     label: "Tamil",
     nativeLabel: "தமிழ்",
     shortLabel: "த",
@@ -46,6 +51,7 @@ export const SUPPORTED_LANGUAGES: LanguageConfig[] = [
   },
   {
     code: "te-IN",
+    whisperLanguage: "telugu",
     label: "Telugu",
     nativeLabel: "తెలుగు",
     shortLabel: "తె",

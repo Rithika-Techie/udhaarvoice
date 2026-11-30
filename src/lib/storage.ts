@@ -14,6 +14,15 @@ const FALLBACK_STORAGE_KEY = "udhaarvoice_fallback_v1";
 
 export type StorageBackend = "indexeddb" | "localstorage";
 
+export interface ModelInstallRecord {
+  modelId: string;
+  installedAt: string;
+  verified: boolean;
+  totalBytes: number;
+  fileCount: number;
+  persistentStorageGranted: boolean;
+}
+
 export interface LedgerState {
   customers: Customer[];
   transactions: Transaction[];
@@ -306,3 +315,65 @@ export async function resetToDemoData(): Promise<LedgerState> {
   db.close();
   return loadLedgerState();
 }
+
+const FALLBACK_MODEL_KEY = "udhaarvoice_model_install_v1";
+
+export async function getModelInstallRecord(): Promise<ModelInstallRecord | null> {
+  if (!isIndexedDBAvailable()) {
+    if (typeof window === "undefined") return null;
+    const raw = window.localStorage.getItem(FALLBACK_MODEL_KEY);
+    return raw ? (JSON.parse(raw) as ModelInstallRecord) : null;
+  }
+
+  try {
+    const db = await openDatabase();
+    const record = await getSetting<ModelInstallRecord>(db, "offlineModel");
+    db.close();
+    return record ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveModelInstallRecord(
+  record: ModelInstallRecord
+): Promise<void> {
+  if (!isIndexedDBAvailable()) {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(FALLBACK_MODEL_KEY, JSON.stringify(record));
+    return;
+  }
+
+  try {
+    const db = await openDatabase();
+    await putInStore(db, STORE_SETTINGS, {
+      key: "offlineModel",
+      value: record,
+    });
+    db.close();
+  } catch {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(FALLBACK_MODEL_KEY, JSON.stringify(record));
+    }
+  }
+}
+
+export async function clearModelInstallRecord(): Promise<void> {
+  if (!isIndexedDBAvailable()) {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(FALLBACK_MODEL_KEY);
+    }
+    return;
+  }
+
+  try {
+    const db = await openDatabase();
+    await deleteFromStore(db, STORE_SETTINGS, "offlineModel");
+    db.close();
+  } catch {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(FALLBACK_MODEL_KEY);
+    }
+  }
+}
+

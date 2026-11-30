@@ -1,64 +1,37 @@
-// ABOUTME: Wraps browser Web Speech API for single-utterance tap-to-record recognition.
-// ABOUTME: Handles unsupported browsers, mic permissions, empty speech, and network errors.
+// ABOUTME: Runs fully offline in-browser speech recognition using Xenova/whisper-base ONNX.
+// ABOUTME: Handles one-time model caching, verification, 16kHz audio capture, and local inference.
+import { getLanguageConfig } from "@/lib/languages";
+import {
+  clearModelInstallRecord,
+  getModelInstallRecord,
+  saveModelInstallRecord,
+  type ModelInstallRecord,
+} from "@/lib/storage";
 import type { LanguageCode } from "@/types/ledger";
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-  confidence: number;
-}
+export const OFFLINE_MODEL_ID = "Xenova/whisper-base";
+const TRANSFORMERS_CACHE_NAME = "transformers-cache";
+const TARGET_SAMPLE_RATE = 16000;
+const MIN_SPEECH_RMS = 0.004;
 
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  length: number;
-  [index: number]: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: SpeechRecognitionResultLike;
-  };
-}
-
-interface SpeechRecognitionErrorEventLike {
-  error: string;
-  message?: string;
-}
-
-export interface SpeechRecognitionLike {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onstart: (() => void) | null;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  const win = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
-}
-
-export function isSpeechRecognitionSupported(): boolean {
-  return getSpeechRecognitionCtor() !== null;
-}
+const REQUIRED_MODEL_FILES = new Set([
+  "config.json",
+  "generation_config.json",
+  "preprocessor_config.json",
+  "tokenizer.json",
+  "tokenizer_config.json",
+  "vocab.json",
+  "merges.txt",
+  "normalizer.json",
+  "added_tokens.json",
+  "special_tokens_map.json",
+  "onnx/encoder_model_quantized.onnx",
+  "onnx/decoder_model_merged_quantized.onnx",
+]);
 
 export type SpeechErrorCode =
   | "unsupported"
+  | "model-not-installed"
   | "permission-denied"
   | "no-speech"
   | "no-mic"
@@ -66,13 +39,407 @@ export type SpeechErrorCode =
   | "aborted"
   | "unknown";
 
-export interface SpeechSessionCallbacks {
-  language: LanguageCode;
-  onStart?: () => void;
-  onInterimTranscript?: (text: string) => void;
-  onFinalTranscript: (text: string) => void;
-  onError: (code: SpeechErrorCode, message: string) => void;
-  onEnd?: () => void;
+export interface ModelDownloadInfo {
+  modelId: string;
+  totalBytes: number;
+  fileCount: number;
+  files: Array<{ path: string; size: number }>;
+}
+
+export interface ModelDownloadProgress {
+  phase: "downloading" | "verifying" | "ready";
+  percent: number;
+  loadedBytes: number;
+  totalBytes: number;
+  currentFile?: string;
+}
+
+export interface OfflineModelStatus {
+  installed: boolean;
+  verified: boolean;
+  cachePresent: boolean;
+  record: ModelInstallRecord | null;
+}
+
+type AsrPipeline = (
+  audio: Float32Array,
+  options?: {
+    language?: string;
+    task?: "transcribe" | "translate";
+    chunk_length_s?: number;
+  }
+) => Promise<{ text: string } | Array<{ text: string }>>;
+
+let cachedPipeline: AsrPipeline | null = null;
+let pipelineLoadPromise: Promise<AsrPipeline> | null = null;
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
+}
+
+export function isAudioCaptureSupported(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== "undefined" &&
+    typeof AudioContext !== "undefined"
+  );
+}
+
+export async function verifyModelCachePresent(): Promise<{
+  present: boolean;
+  cachedBytes: number;
+  cachedCount: number;
+}> {
+  if (typeof window === "undefined" || typeof caches === "undefined") {
+    return { present: false, cachedBytes: 0, cachedCount: 0 };
+  }
+
+  try {
+    const cache = await caches.open(TRANSFORMERS_CACHE_NAME);
+    const keys = await cache.keys();
+    const modelEntries = keys.filter((req) =>
+      req.url.includes(OFFLINE_MODEL_ID)
+    );
+
+    const hasEncoder = modelEntries.some((req) =>
+      req.url.includes("encoder_model_quantized.onnx")
+    );
+    const hasDecoder = modelEntries.some((req) =>
+      req.url.includes("decoder_model_merged_quantized.onnx")
+    );
+
+    let cachedBytes = 0;
+    for (const req of modelEntries) {
+      const res = await cache.match(req);
+      if (res) {
+        const lenHeader = res.headers.get("content-length");
+        if (lenHeader) {
+          cachedBytes += Number.parseInt(lenHeader, 10) || 0;
+        }
+      }
+    }
+
+    return {
+      present: hasEncoder && hasDecoder,
+      cachedBytes,
+      cachedCount: modelEntries.length,
+    };
+  } catch {
+    return { present: false, cachedBytes: 0, cachedCount: 0 };
+  }
+}
+
+export async function checkOfflineModelStatus(): Promise<OfflineModelStatus> {
+  const [record, cacheInfo] = await Promise.all([
+    getModelInstallRecord(),
+    verifyModelCachePresent(),
+  ]);
+
+  const installed = Boolean(record?.verified && cacheInfo.present);
+  return {
+    installed,
+    verified: Boolean(record?.verified),
+    cachePresent: cacheInfo.present,
+    record,
+  };
+}
+
+export async function fetchModelDownloadInfo(): Promise<ModelDownloadInfo> {
+  const res = await fetch(
+    `https://huggingface.co/api/models/${OFFLINE_MODEL_ID}/tree/main?recursive=true`
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to fetch model file sizes (${res.status}).`);
+  }
+  const tree = (await res.json()) as Array<{
+    type: string;
+    path: string;
+    size?: number;
+  }>;
+
+  const files = tree
+    .filter((entry) => entry.type === "file" && REQUIRED_MODEL_FILES.has(entry.path))
+    .map((entry) => ({
+      path: entry.path,
+      size: entry.size ?? 0,
+    }));
+
+  const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+  return {
+    modelId: OFFLINE_MODEL_ID,
+    totalBytes,
+    fileCount: files.length,
+    files,
+  };
+}
+
+async function getTransformersModule(allowRemote: boolean) {
+  const transformers = await import("@huggingface/transformers");
+  transformers.env.allowLocalModels = false;
+  transformers.env.allowRemoteModels = allowRemote;
+  transformers.env.useBrowserCache = true;
+  if (transformers.env.backends?.onnx?.wasm) {
+    transformers.env.backends.onnx.wasm.wasmPaths = "/ort/";
+  }
+  return transformers;
+}
+
+export async function installOfflineModel(
+  onProgress: (progress: ModelDownloadProgress) => void
+): Promise<ModelInstallRecord> {
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    throw new Error(
+      "Internet connection is required for the one-time model download."
+    );
+  }
+
+  let knownTotalBytes = 0;
+  let expectedFileCount = REQUIRED_MODEL_FILES.size;
+
+  try {
+    const info = await fetchModelDownloadInfo();
+    knownTotalBytes = info.totalBytes;
+    expectedFileCount = info.fileCount;
+  } catch {
+    // Fall back to byte totals reported by progress_callback if tree API fails.
+  }
+
+  const fileTotals = new Map<string, number>();
+  const fileLoaded = new Map<string, number>();
+
+  const transformers = await getTransformersModule(true);
+  const pipelineFactory = transformers.pipeline as unknown as (
+    task: string,
+    model: string,
+    options: Record<string, unknown>
+  ) => Promise<AsrPipeline>;
+
+  const pipe = await pipelineFactory(
+    "automatic-speech-recognition",
+    OFFLINE_MODEL_ID,
+    {
+      dtype: "q8",
+      device: "wasm",
+      progress_callback: (event: {
+        status?: string;
+        file?: string;
+        loaded?: number;
+        total?: number;
+      }) => {
+        if (!event.file) return;
+        if (typeof event.total === "number" && event.total > 0) {
+          fileTotals.set(event.file, event.total);
+        }
+        if (typeof event.loaded === "number") {
+          fileLoaded.set(event.file, event.loaded);
+        }
+        if (event.status === "done") {
+          const totalForFile = fileTotals.get(event.file) ?? 0;
+          if (totalForFile > 0) {
+            fileLoaded.set(event.file, totalForFile);
+          }
+        }
+
+        const loadedSum = Array.from(fileLoaded.values()).reduce(
+          (a, b) => a + b,
+          0
+        );
+        const reportedTotalSum = Array.from(fileTotals.values()).reduce(
+          (a, b) => a + b,
+          0
+        );
+        const totalBytes = Math.max(knownTotalBytes, reportedTotalSum);
+        const percent =
+          totalBytes > 0
+            ? Math.min(99, Math.round((loadedSum / totalBytes) * 100))
+            : 0;
+
+        onProgress({
+          phase: "downloading",
+          percent,
+          loadedBytes: loadedSum,
+          totalBytes,
+          currentFile: event.file,
+        });
+      },
+    }
+  );
+
+  onProgress({
+    phase: "verifying",
+    percent: 99,
+    loadedBytes: knownTotalBytes,
+    totalBytes: knownTotalBytes,
+  });
+
+  // Verify the downloaded ONNX model actually executes locally in WASM.
+  await pipe(new Float32Array(TARGET_SAMPLE_RATE / 5), {
+    language: "english",
+    task: "transcribe",
+  });
+
+  // Lock down remote downloads once verified so inference never hits the network.
+  transformers.env.allowRemoteModels = false;
+  cachedPipeline = pipe;
+
+  let persistentStorageGranted = false;
+  if (typeof navigator !== "undefined" && navigator.storage?.persist) {
+    try {
+      persistentStorageGranted = await navigator.storage.persist();
+    } catch {
+      persistentStorageGranted = false;
+    }
+  }
+
+  const cacheInfo = await verifyModelCachePresent();
+  const finalBytes = Math.max(
+    knownTotalBytes,
+    cacheInfo.cachedBytes,
+    Array.from(fileTotals.values()).reduce((a, b) => a + b, 0)
+  );
+
+  const record: ModelInstallRecord = {
+    modelId: OFFLINE_MODEL_ID,
+    installedAt: new Date().toISOString(),
+    verified: true,
+    totalBytes: finalBytes,
+    fileCount: Math.max(expectedFileCount, cacheInfo.cachedCount),
+    persistentStorageGranted,
+  };
+
+  await saveModelInstallRecord(record);
+
+  onProgress({
+    phase: "ready",
+    percent: 100,
+    loadedBytes: finalBytes,
+    totalBytes: finalBytes,
+  });
+
+  return record;
+}
+
+export async function removeOfflineModel(): Promise<void> {
+  cachedPipeline = null;
+  pipelineLoadPromise = null;
+  await clearModelInstallRecord();
+  if (typeof caches !== "undefined") {
+    const cache = await caches.open(TRANSFORMERS_CACHE_NAME);
+    const keys = await cache.keys();
+    await Promise.all(
+      keys
+        .filter((req) => req.url.includes(OFFLINE_MODEL_ID))
+        .map((req) => cache.delete(req))
+    );
+  }
+}
+
+async function ensureOfflinePipelineLoaded(): Promise<AsrPipeline> {
+  if (cachedPipeline) {
+    return cachedPipeline;
+  }
+  if (pipelineLoadPromise) {
+    return pipelineLoadPromise;
+  }
+
+  pipelineLoadPromise = (async () => {
+    const status = await checkOfflineModelStatus();
+    if (!status.installed) {
+      throw new Error("MODEL_NOT_INSTALLED");
+    }
+
+    const transformers = await getTransformersModule(false);
+    const pipelineFactory = transformers.pipeline as unknown as (
+      task: string,
+      model: string,
+      options: Record<string, unknown>
+    ) => Promise<AsrPipeline>;
+
+    const pipe = await pipelineFactory(
+      "automatic-speech-recognition",
+      OFFLINE_MODEL_ID,
+      {
+        dtype: "q8",
+        device: "wasm",
+        local_files_only: true,
+      }
+    );
+
+    cachedPipeline = pipe;
+    return pipe;
+  })();
+
+  try {
+    return await pipelineLoadPromise;
+  } finally {
+    pipelineLoadPromise = null;
+  }
+}
+
+function computeRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    sumSq += samples[i] * samples[i];
+  }
+  return Math.sqrt(sumSq / samples.length);
+}
+
+async function decodeBlobTo16kMono(blob: Blob): Promise<Float32Array> {
+  const arrayBuffer = await blob.arrayBuffer();
+  const audioCtx = new AudioContext();
+  try {
+    const decoded = await audioCtx.decodeAudioData(arrayBuffer);
+    const targetLength = Math.max(
+      1,
+      Math.ceil(decoded.duration * TARGET_SAMPLE_RATE)
+    );
+    const offlineCtx = new OfflineAudioContext(
+      1,
+      targetLength,
+      TARGET_SAMPLE_RATE
+    );
+    const source = offlineCtx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offlineCtx.destination);
+    source.start(0);
+    const rendered = await offlineCtx.startRendering();
+    return rendered.getChannelData(0);
+  } finally {
+    await audioCtx.close();
+  }
+}
+
+export async function transcribeAudioSamples(
+  samples: Float32Array,
+  language: LanguageCode
+): Promise<string> {
+  if (computeRms(samples) < MIN_SPEECH_RMS) {
+    throw new Error("NO_SPEECH_DETECTED");
+  }
+
+  const pipe = await ensureOfflinePipelineLoaded();
+  const langConfig = getLanguageConfig(language);
+  const output = await pipe(samples, {
+    language: langConfig.whisperLanguage,
+    task: "transcribe",
+  });
+
+  const text = Array.isArray(output)
+    ? output.map((o) => o.text).join(" ")
+    : output.text;
+
+  return text.trim();
 }
 
 export function mapSpeechError(error: string): {
@@ -80,29 +447,33 @@ export function mapSpeechError(error: string): {
   message: string;
 } {
   switch (error) {
+    case "MODEL_NOT_INSTALLED":
+      return {
+        code: "model-not-installed",
+        message:
+          "Offline voice model is not installed yet. Download it once above (needs internet) or use Manual Entry.",
+      };
+    case "NotAllowedError":
+    case "PermissionDeniedError":
     case "not-allowed":
-    case "service-not-allowed":
       return {
         code: "permission-denied",
         message:
-          "Microphone access is blocked. Tap the lock/site icon in your browser address bar, allow Microphone, and reload.",
+          "Microphone access is blocked. Allow Microphone permission in your browser settings and try again.",
       };
-    case "no-speech":
-      return {
-        code: "no-speech",
-        message: "No speech detected. Tap to try again.",
-      };
+    case "NotFoundError":
+    case "DevicesNotFoundError":
     case "audio-capture":
       return {
         code: "no-mic",
         message:
-          "No microphone detected. Check your mic or use the manual entry button below.",
+          "No microphone detected. Connect a microphone or use Manual Entry below.",
       };
-    case "network":
+    case "NO_SPEECH_DETECTED":
+    case "no-speech":
       return {
-        code: "network",
-        message:
-          "Voice recognition needs internet in this browser. You can use manual entry offline.",
+        code: "no-speech",
+        message: "No speech detected. Tap to try again.",
       };
     case "aborted":
       return {
@@ -112,82 +483,147 @@ export function mapSpeechError(error: string): {
     default:
       return {
         code: "unknown",
-        message: "Could not hear clearly. Tap to try again or use manual entry.",
+        message:
+          "Could not process voice recording. Tap to try again or use Manual Entry.",
       };
   }
 }
 
-export function startSingleSpeechCapture(
-  callbacks: SpeechSessionCallbacks
-): { stop: () => void; abort: () => void } | null {
-  const Ctor = getSpeechRecognitionCtor();
-  if (!Ctor) {
+export interface OfflineAudioSession {
+  stop: () => void;
+  abort: () => void;
+}
+
+export interface AudioCaptureCallbacks {
+  language: LanguageCode;
+  onStart?: () => void;
+  onProcessing?: () => void;
+  onFinalTranscript: (text: string) => void;
+  onError: (code: SpeechErrorCode, message: string) => void;
+  onEnd?: () => void;
+}
+
+export function startOfflineAudioCapture(
+  callbacks: AudioCaptureCallbacks
+): OfflineAudioSession | null {
+  if (!isAudioCaptureSupported()) {
     callbacks.onError(
       "unsupported",
-      "Voice recognition is not supported in this browser (works best in Chrome or Edge). Use manual entry below."
+      "Microphone recording is not supported in this browser. Use Manual Entry below."
     );
     return null;
   }
 
-  const recognition = new Ctor();
-  recognition.lang = callbacks.language;
-  recognition.continuous = false;
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 1;
+  let mediaRecorder: MediaRecorder | null = null;
+  let stream: MediaStream | null = null;
+  let aborted = false;
+  let autoStopTimer: ReturnType<typeof setTimeout> | null = null;
+  const chunks: BlobPart[] = [];
 
-  let finalTranscript = "";
-  let deliveredFinal = false;
-
-  recognition.onstart = () => {
-    callbacks.onStart?.();
+  const cleanupStream = () => {
+    if (autoStopTimer) {
+      clearTimeout(autoStopTimer);
+      autoStopTimer = null;
+    }
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+      stream = null;
+    }
   };
 
-  recognition.onresult = (event) => {
-    let interim = "";
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      const result = event.results[i];
-      const text = result[0]?.transcript ?? "";
-      if (result.isFinal) {
-        finalTranscript += ` ${text}`;
-      } else {
-        interim += text;
+  (async () => {
+    try {
+      const status = await checkOfflineModelStatus();
+      if (!status.installed) {
+        const mapped = mapSpeechError("MODEL_NOT_INSTALLED");
+        callbacks.onError(mapped.code, mapped.message);
+        callbacks.onEnd?.();
+        return;
       }
+
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      });
+
+      if (aborted) {
+        cleanupStream();
+        return;
+      }
+
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          chunks.push(event.data);
+        }
+      };
+
+      mediaRecorder.onstop = async () => {
+        cleanupStream();
+        if (aborted) {
+          callbacks.onEnd?.();
+          return;
+        }
+
+        try {
+          callbacks.onProcessing?.();
+          const blob = new Blob(chunks, {
+            type: mediaRecorder?.mimeType || "audio/webm",
+          });
+          const samples = await decodeBlobTo16kMono(blob);
+          const transcript = await transcribeAudioSamples(
+            samples,
+            callbacks.language
+          );
+          if (!transcript) {
+            const mapped = mapSpeechError("NO_SPEECH_DETECTED");
+            callbacks.onError(mapped.code, mapped.message);
+          } else {
+            callbacks.onFinalTranscript(transcript);
+          }
+        } catch (err) {
+          const key =
+            err instanceof Error ? err.message : "unknown";
+          const mapped = mapSpeechError(key);
+          callbacks.onError(mapped.code, mapped.message);
+        } finally {
+          callbacks.onEnd?.();
+        }
+      };
+
+      mediaRecorder.start();
+      callbacks.onStart?.();
+
+      // Cap single-transaction recording at 10 seconds to avoid accidental chatter.
+      autoStopTimer = setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          mediaRecorder.stop();
+        }
+      }, 10_000);
+    } catch (err) {
+      cleanupStream();
+      const errName = err instanceof Error ? err.name : "unknown";
+      const mapped = mapSpeechError(errName);
+      callbacks.onError(mapped.code, mapped.message);
+      callbacks.onEnd?.();
     }
-
-    const combined = `${finalTranscript} ${interim}`.trim();
-    if (interim && !finalTranscript.trim()) {
-      callbacks.onInterimTranscript?.(combined);
-    } else if (finalTranscript.trim()) {
-      deliveredFinal = true;
-      callbacks.onFinalTranscript(finalTranscript.trim());
-    }
-  };
-
-  recognition.onerror = (event) => {
-    const mapped = mapSpeechError(event.error);
-    callbacks.onError(mapped.code, mapped.message);
-  };
-
-  recognition.onend = () => {
-    if (!deliveredFinal && finalTranscript.trim()) {
-      deliveredFinal = true;
-      callbacks.onFinalTranscript(finalTranscript.trim());
-    }
-    callbacks.onEnd?.();
-  };
-
-  try {
-    recognition.start();
-  } catch {
-    callbacks.onError(
-      "unknown",
-      "Could not start microphone. Tap again or use manual entry."
-    );
-    return null;
-  }
+  })();
 
   return {
-    stop: () => recognition.stop(),
-    abort: () => recognition.abort(),
+    stop: () => {
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+      }
+    },
+    abort: () => {
+      aborted = true;
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+      }
+      cleanupStream();
+    },
   };
 }

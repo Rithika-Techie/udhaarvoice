@@ -1,5 +1,5 @@
-// ABOUTME: Renders the primary tap-to-record microphone workflow for rapid shopkeeper entry.
-// ABOUTME: Auto-saves clear utterances immediately and surfaces concise prompts on ambiguity.
+// ABOUTME: Renders the primary tap-to-record offline microphone workflow for shopkeepers.
+// ABOUTME: Integrates first-time Whisper model setup, local transcription, and manual fallback.
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -7,15 +7,19 @@ import {
   AlertCircle,
   CheckCircle2,
   Keyboard,
+  Loader2,
   Mic,
   Square,
   Volume2,
 } from "lucide-react";
+import { OfflineModelSetup } from "@/components/OfflineModelSetup";
 import { formatINR } from "@/lib/calculations";
 import { getLanguageConfig } from "@/lib/languages";
 import {
-  isSpeechRecognitionSupported,
-  startSingleSpeechCapture,
+  checkOfflineModelStatus,
+  isAudioCaptureSupported,
+  startOfflineAudioCapture,
+  type OfflineModelStatus,
   type SpeechErrorCode,
 } from "@/lib/speech";
 import type {
@@ -78,8 +82,8 @@ interface VoiceEntryPanelProps {
 }
 
 const noopSubscribe = () => () => {};
-const getSpeechSupportSnapshot = () => isSpeechRecognitionSupported();
-const getServerSpeechSupportSnapshot = () => true;
+const getAudioSupportSnapshot = () => isAudioCaptureSupported();
+const getServerAudioSupportSnapshot = () => true;
 
 export function VoiceEntryPanel({
   language,
@@ -89,13 +93,22 @@ export function VoiceEntryPanel({
   onConfirmOverpayment,
   onOpenManualEntry,
 }: VoiceEntryPanelProps) {
-  const speechSupported = useSyncExternalStore(
+  const audioSupported = useSyncExternalStore(
     noopSubscribe,
-    getSpeechSupportSnapshot,
-    getServerSpeechSupportSnapshot
+    getAudioSupportSnapshot,
+    getServerAudioSupportSnapshot
   );
+
+  const [modelStatus, setModelStatus] = useState<OfflineModelStatus>({
+    installed: false,
+    verified: false,
+    cachePresent: false,
+    record: null,
+  });
+  const [checkingModel, setCheckingModel] = useState(true);
   const [isListening, setIsListening] = useState(false);
-  const [interimText, setInterimText] = useState("");
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [recognizedText, setRecognizedText] = useState("");
   const [lastSaved, setLastSaved] = useState<LastSavedFeedback | null>(null);
   const [errorBanner, setErrorBanner] = useState<{
     code?: SpeechErrorCode;
@@ -121,6 +134,10 @@ export function VoiceEntryPanel({
   );
 
   useEffect(() => {
+    checkOfflineModelStatus()
+      .then((status) => setModelStatus(status))
+      .finally(() => setCheckingModel(false));
+
     return () => {
       activeSessionRef.current?.abort();
     };
@@ -136,30 +153,41 @@ export function VoiceEntryPanel({
   }
 
   function handleMicTap() {
+    if (isProcessing) return;
+
     if (isListening) {
       activeSessionRef.current?.stop();
       return;
     }
 
-    clearTransientPrompts();
-    setInterimText("");
+    if (!modelStatus.installed) {
+      setErrorBanner({
+        code: "model-not-installed",
+        message:
+          "Download the offline voice model above first (one-time setup), or use Manual Entry below.",
+      });
+      return;
+    }
 
-    const session = startSingleSpeechCapture({
+    clearTransientPrompts();
+    setRecognizedText("");
+
+    const session = startOfflineAudioCapture({
       language,
       onStart: () => {
         setIsListening(true);
       },
-      onInterimTranscript: (text) => {
-        setInterimText(text);
+      onProcessing: () => {
+        setIsListening(false);
+        setIsProcessing(true);
       },
       onFinalTranscript: async (finalText) => {
-        setInterimText(finalText);
-        setIsListening(false);
+        setRecognizedText(finalText);
+        setIsProcessing(false);
         const result = await onTranscriptCaptured(finalText);
 
         if (result.autoSaved) {
           setLastSaved(result.autoSaved);
-          setInterimText("");
           return;
         }
         if (result.duplicateCandidate) {
@@ -180,12 +208,14 @@ export function VoiceEntryPanel({
       },
       onError: (code, message) => {
         setIsListening(false);
+        setIsProcessing(false);
         if (code !== "aborted") {
           setErrorBanner({ code, message });
         }
       },
       onEnd: () => {
         setIsListening(false);
+        setIsProcessing(false);
         activeSessionRef.current = null;
       },
     });
@@ -193,14 +223,23 @@ export function VoiceEntryPanel({
     activeSessionRef.current = session;
   }
 
+  const micDisabled = !audioSupported || isProcessing;
+
   return (
     <section
       aria-label="Quick voice entry"
-      className="bg-white rounded-3xl border-2 border-teal-200 p-5 shadow-sm"
+      className="bg-white rounded-3xl border-2 border-teal-200 p-5 shadow-sm space-y-4"
     >
+      {!checkingModel && (
+        <OfflineModelSetup
+          status={modelStatus}
+          onStatusChange={setModelStatus}
+        />
+      )}
+
       <div className="flex flex-col items-center text-center">
         <p className="text-xs font-bold uppercase tracking-wider text-teal-800 mb-1">
-          Tap Mic &amp; Speak Once
+          Tap Mic &amp; Speak Once (Offline)
         </p>
         <p className="text-sm text-slate-600 mb-4">
           Example:{" "}
@@ -216,21 +255,27 @@ export function VoiceEntryPanel({
         <button
           type="button"
           onClick={handleMicTap}
-          disabled={!speechSupported}
+          disabled={micDisabled}
           aria-label={
             isListening
               ? "Stop voice recording"
-              : "Tap to record voice transaction"
+              : isProcessing
+                ? "Recognizing speech offline"
+                : "Tap to record voice transaction"
           }
           className={`relative flex items-center justify-center w-28 h-28 rounded-full shadow-lg transition-transform active:scale-95 focus:outline-none focus:ring-4 ${
-            !speechSupported
-              ? "bg-slate-200 text-slate-500 cursor-not-allowed"
-              : isListening
-                ? "bg-rose-600 hover:bg-rose-700 text-white focus:ring-rose-200"
-                : "bg-teal-700 hover:bg-teal-800 text-white focus:ring-teal-200"
+            !audioSupported || !modelStatus.installed
+              ? "bg-slate-200 text-slate-500"
+              : isProcessing
+                ? "bg-amber-600 text-white cursor-wait"
+                : isListening
+                  ? "bg-rose-600 hover:bg-rose-700 text-white focus:ring-rose-200"
+                  : "bg-teal-700 hover:bg-teal-800 text-white focus:ring-teal-200"
           }`}
         >
-          {isListening ? (
+          {isProcessing ? (
+            <Loader2 className="w-10 h-10 animate-spin" />
+          ) : isListening ? (
             <Square className="w-10 h-10 fill-current" />
           ) : (
             <Mic className="w-12 h-12" />
@@ -238,61 +283,69 @@ export function VoiceEntryPanel({
         </button>
 
         <p className="mt-3 text-sm font-bold text-slate-800">
-          {!speechSupported
-            ? "Voice not supported in this browser"
-            : isListening
-              ? "Listening... Tap to stop"
-              : "Tap microphone to record"}
+          {!audioSupported
+            ? "Microphone recording not supported in this browser"
+            : !modelStatus.installed
+              ? "Install offline model above to enable voice"
+              : isProcessing
+                ? "Understanding speech locally..."
+                : isListening
+                  ? "Listening... Tap to stop & save"
+                  : "Tap microphone to record"}
         </p>
 
-        {interimText && (
+        {recognizedText && (
           <div className="mt-3 w-full rounded-xl bg-slate-100 px-3 py-2 text-sm text-slate-800 flex items-center justify-center gap-2">
             <Volume2 className="w-4 h-4 text-teal-700 shrink-0" />
-            <span className="italic">&ldquo;{interimText}&rdquo;</span>
+            <span className="italic">&ldquo;{recognizedText}&rdquo;</span>
           </div>
         )}
       </div>
 
-      {lastSaved && !isListening && !errorBanner && !pendingIntent && (
-        <div
-          role="status"
-          className="mt-4 rounded-2xl bg-emerald-50 border border-emerald-300 p-3.5 text-emerald-950"
-        >
-          <div className="flex items-start gap-2.5">
-            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-            <div className="flex-1 text-left">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-base">
-                  {lastSaved.transaction.customerName}
-                </span>
-                <span
-                  className={`text-xs font-bold px-2 py-0.5 rounded-full ${
-                    lastSaved.transaction.type === "credit"
-                      ? "bg-rose-100 text-rose-800"
-                      : "bg-emerald-200 text-emerald-900"
-                  }`}
-                >
-                  {lastSaved.transaction.type === "credit"
-                    ? `+ ${formatINR(lastSaved.transaction.amount)} Credit`
-                    : `- ${formatINR(lastSaved.transaction.amount)} Paid`}
-                </span>
+      {lastSaved &&
+        !isListening &&
+        !isProcessing &&
+        !errorBanner &&
+        !pendingIntent && (
+          <div
+            role="status"
+            className="rounded-2xl bg-emerald-50 border border-emerald-300 p-3.5 text-emerald-950"
+          >
+            <div className="flex items-start gap-2.5">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="flex-1 text-left">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-base">
+                    {lastSaved.transaction.customerName}
+                  </span>
+                  <span
+                    className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                      lastSaved.transaction.type === "credit"
+                        ? "bg-rose-100 text-rose-800"
+                        : "bg-emerald-200 text-emerald-900"
+                    }`}
+                  >
+                    {lastSaved.transaction.type === "credit"
+                      ? `+ ${formatINR(lastSaved.transaction.amount)} Credit`
+                      : `- ${formatINR(lastSaved.transaction.amount)} Paid`}
+                  </span>
+                </div>
+                <p className="text-xs text-emerald-800 mt-1">
+                  Updated balance:{" "}
+                  <span className="font-bold">
+                    {formatINR(lastSaved.updatedBalance)}
+                  </span>
+                  {lastSaved.isNewCustomer ? " • New customer added" : ""}
+                </p>
               </div>
-              <p className="text-xs text-emerald-800 mt-1">
-                Updated balance:{" "}
-                <span className="font-bold">
-                  {formatINR(lastSaved.updatedBalance)}
-                </span>
-                {lastSaved.isNewCustomer ? " • New customer added" : ""}
-              </p>
             </div>
           </div>
-        </div>
-      )}
+        )}
 
       {errorBanner && (
         <div
           role="alert"
-          className="mt-4 rounded-2xl bg-rose-50 border border-rose-300 p-3.5 text-rose-950 text-left"
+          className="rounded-2xl bg-rose-50 border border-rose-300 p-3.5 text-rose-950 text-left"
         >
           <div className="flex items-start gap-2">
             <AlertCircle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
@@ -311,7 +364,7 @@ export function VoiceEntryPanel({
       )}
 
       {pendingIntent && pendingIntent.status === "ambiguous_customer" && (
-        <div className="mt-4 rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
+        <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
           <p className="text-sm font-bold text-amber-950">
             Which customer for {formatINR(pendingIntent.amount ?? 0)} (
             {pendingIntent.type})?
@@ -342,7 +395,7 @@ export function VoiceEntryPanel({
       {pendingIntent &&
         (pendingIntent.status === "unclear_name" ||
           pendingIntent.status === "unclear_amount") && (
-          <div className="mt-4 rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
+          <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
             <p className="text-sm font-bold text-amber-950">
               {pendingIntent.reason}
             </p>
@@ -368,7 +421,7 @@ export function VoiceEntryPanel({
         )}
 
       {duplicatePrompt && (
-        <div className="mt-4 rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
+        <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
           <p className="text-sm font-bold text-amber-950">
             Same {formatINR(duplicatePrompt.amount)} {duplicatePrompt.type} for{" "}
             {duplicatePrompt.customerName} was just recorded. Save again?
@@ -396,7 +449,7 @@ export function VoiceEntryPanel({
       )}
 
       {overpaymentPrompt && (
-        <div className="mt-4 rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
+        <div className="rounded-2xl bg-amber-50 border border-amber-300 p-3.5 text-left space-y-2">
           <p className="text-sm font-bold text-amber-950">
             {overpaymentPrompt.customerName} owes{" "}
             {formatINR(overpaymentPrompt.currentBalance)}, which is less than{" "}
@@ -424,7 +477,7 @@ export function VoiceEntryPanel({
         </div>
       )}
 
-      <div className="mt-4 pt-3 border-t border-slate-100 flex justify-center">
+      <div className="pt-3 border-t border-slate-100 flex justify-center">
         <button
           type="button"
           onClick={() => onOpenManualEntry()}
