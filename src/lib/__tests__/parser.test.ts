@@ -391,4 +391,28 @@ describe("parseVoiceTranscript", () => {
     expect(res.amount).toBe(1500);
     expect(res.type).toBe("credit");
   });
+
+  it("includes homophone customers as candidates instead of short-circuiting on exact match", () => {
+    const db = [
+      makeCustomer("c1", "Anita"),
+      makeCustomer("c2", "Anitha"),
+      makeCustomer("c3", "Santosh"),
+      makeCustomer("c4", "Santhosh"),
+    ];
+
+    const res1 = parseVoiceTranscript("Anita 500 rupees credit", "en-IN", db);
+    expect(res1.status).toBe("ambiguous_customer");
+    expect(res1.matchedCustomer).toBeUndefined();
+    expect(res1.candidateCustomers?.map((c) => c.name)).toEqual([
+      "Anita",
+      "Anitha",
+    ]);
+
+    const res2 = parseVoiceTranscript("Santosh paid 200", "en-IN", db);
+    expect(res2.status).toBe("ambiguous_customer");
+    expect(res2.candidateCustomers?.map((c) => c.name)).toEqual([
+      "Santosh",
+      "Santhosh",
+    ]);
+  });
 });

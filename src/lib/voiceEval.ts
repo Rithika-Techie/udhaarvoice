@@ -211,6 +211,15 @@ export function buildIndianTestCustomers(): Customer[] {
   }));
 }
 
+export type EvalFailureStage =
+  | "none"
+  | "provider_error"
+  | "transcription"
+  | "extraction"
+  | "matching"
+  | "amount"
+  | "type";
+
 export interface VoiceEvalRun {
   id: string;
   recordedAt: string;
@@ -234,6 +243,7 @@ export interface VoiceEvalRun {
   amountMatched: boolean;
   typeMatched: boolean;
   completeMatched: boolean;
+  failureStage?: EvalFailureStage;
   providerMode?: EvalProviderMode;
   durationMs?: number;
   error?: string;
@@ -320,6 +330,7 @@ export function evaluateRealRecording(params: {
       amountMatched: false,
       typeMatched: false,
       completeMatched: false,
+      failureStage: "provider_error",
       providerMode: params.providerMode,
       durationMs: params.durationMs,
       error: params.error,
@@ -352,6 +363,26 @@ export function evaluateRealRecording(params: {
     typeMatched &&
     parsed.status === "clear";
 
+  let failureStage: EvalFailureStage = "none";
+  if (!completeMatched) {
+    if (!nameInCandidates) {
+      const transcriptLower = params.actualTranscript.toLowerCase();
+      if (!transcriptLower.includes(expectedNorm)) {
+        failureStage = "transcription";
+      } else if (!parsedPrimary) {
+        failureStage = "extraction";
+      } else {
+        failureStage = "matching";
+      }
+    } else if (!nameMatched) {
+      failureStage = "matching";
+    } else if (!amountMatched) {
+      failureStage = "amount";
+    } else if (!typeMatched) {
+      failureStage = "type";
+    }
+  }
+
   return {
     id: `eval-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     recordedAt: new Date().toISOString(),
@@ -378,6 +409,7 @@ export function evaluateRealRecording(params: {
     amountMatched,
     typeMatched,
     completeMatched,
+    failureStage,
     providerMode: params.providerMode,
     durationMs: params.durationMs,
     error: params.error,

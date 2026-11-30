@@ -495,11 +495,22 @@ function scoreSingleToken(query: string, target: string): number {
 
 function scoreCustomerMatch(query: string, target: string): number {
   const fullScore = scoreSingleToken(query, target);
+  const queryTokens = query.split(/\s+/).filter(Boolean);
   const targetTokens = target.split(/\s+/).filter(Boolean);
-  if (!query.includes(" ") && targetTokens.length > 1) {
+
+  if (queryTokens.length === 1 && targetTokens.length > 1) {
     const firstTokenScore = scoreSingleToken(query, targetTokens[0]) * 0.88;
     return Math.max(fullScore, firstTokenScore);
   }
+
+  if (queryTokens.length > 1 && targetTokens.length === 1) {
+    const bestTokenScore = Math.max(
+      ...queryTokens.map((qt) => scoreSingleToken(qt, targetTokens[0]))
+    );
+    // Slight penalty for extra tokens so exact multi-word DB names still rank higher
+    return Math.max(fullScore, bestTokenScore * 0.85);
+  }
+
   return fullScore;
 }
 
@@ -516,22 +527,19 @@ function matchCustomersWithConfidence(
   }
 
   const exact = customers.find((c) => c.normalizedName === query);
-  if (exact) {
-    return {
-      exact,
-      candidates: [{ customer: exact, score: 1.0 }],
-    };
-  }
 
   const scored = customers
     .map((customer) => ({
       customer,
-      score: scoreCustomerMatch(query, customer.normalizedName),
+      score:
+        exact && customer.id === exact.id
+          ? 1.0
+          : scoreCustomerMatch(query, customer.normalizedName),
     }))
     .filter((item) => item.score >= 0.72)
     .sort((a, b) => b.score - a.score);
 
-  return { candidates: scored };
+  return { exact, candidates: scored };
 }
 
 export function parseVoiceTranscript(
@@ -599,7 +607,11 @@ export function parseVoiceTranscript(
     customers
   );
 
-  if (exact) {
+  const hasHighSimilarityCompetitor =
+    exact !== undefined &&
+    candidates.some((c) => c.customer.id !== exact.id && c.score >= 0.94);
+
+  if (exact && !hasHighSimilarityCompetitor) {
     return {
       status: "clear",
       customerName: exact.name,
